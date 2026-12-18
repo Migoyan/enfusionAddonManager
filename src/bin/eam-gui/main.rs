@@ -1,6 +1,6 @@
-//! `ram-gui`: the window version of the Reforger Addon Manager.
+//! `eam-gui`: the window version of the Enfusion Addon Manager.
 //!
-//! It offers the same features as the `ram` command-line tool: compare the
+//! It offers the same features as the `eam` command-line tool: compare the
 //! source and target folders, tick the addons to update, and update them with
 //! a backup of the previous versions.
 

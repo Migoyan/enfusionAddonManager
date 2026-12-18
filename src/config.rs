@@ -96,7 +96,7 @@ impl Config {
     pub fn source(&self) -> Result<&Path> {
         self.source
             .as_deref()
-            .ok_or_else(|| anyhow!("source folder not configured: ram config --source <folder>"))
+            .ok_or_else(|| anyhow!("source folder not configured: eam config --source <folder>"))
     }
 
     /// Returns the target folder.
@@ -107,7 +107,7 @@ impl Config {
     pub fn target(&self) -> Result<&Path> {
         self.target
             .as_deref()
-            .ok_or_else(|| anyhow!("target folder not configured: ram config --target <folder>"))
+            .ok_or_else(|| anyhow!("target folder not configured: eam config --target <folder>"))
     }
 
     /// Returns the backup settings, or `None` if backups are disabled.

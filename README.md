@@ -1,10 +1,10 @@
-# ram — Enfusion Addon Manager
+# eam — Enfusion Addon Manager
 
 Updates the Enfusion Workbench addons for Arma from the folder where the game
 downloads Workshop mods. Two programs, same features:
 
-- `ram-gui`: a window (table of addons, checkboxes, progress);
-- `ram`: the command line.
+- `eam-gui`: a window (table of addons, checkboxes, progress);
+- `eam`: the command line.
 
 Addons in the two folders are matched by their **GUID** (the `id` field of
 `ServerData.json`), not by their name: two mods can have the same name (for
@@ -13,15 +13,15 @@ example two releases of "BUSHWAR Alouette III") without being the same mod.
 ## Build and install
 
 ```powershell
-cargo build --release          # target\release\ram-gui.exe and target\release\ram.exe
-cargo run --bin ram-gui        # starts the window (development build)
+cargo build --release          # target\release\eam-gui.exe and target\release\eam.exe
+cargo run --bin eam-gui        # starts the window (development build)
 cargo install --path .         # installs both into %USERPROFILE%\.cargo\bin
 cargo test                     # runs the tests
 ```
 
 ## Usage
 
-### Window (`ram-gui`)
+### Window (`eam-gui`)
 
 1. At the top, choose the source folder, the target folder and, if needed, the
    backup folder. The settings are saved automatically.
@@ -32,21 +32,21 @@ cargo test                     # runs the tests
 
 The window refuses to close while an update is running.
 
-### Command line (`ram`)
+### Command line (`eam`)
 
 ```powershell
 # Once and for all (same file as the window:
 # %APPDATA%\enfusion-addon-manager\config.toml)
-ram config --source "G:\reforgerMods\addons" `
+eam config --source "G:\reforgerMods\addons" `
            --target "C:\Users\...\ArmaReforgerWorkbench\addons" `
            --backup "C:\Users\...\ReforgerAddonsBackup" --keep-backups 1
 
-ram                    # = ram status: what has changed
-ram status --all       # everything, including up-to-date and not-installed addons
-ram update -n          # dry run: what would be copied, and how much
-ram update             # updates every addon that has a newer version
-ram update ace rhs     # only the addons whose name contains "ace" or "rhs"
-ram update --help      # all the options (--yes, --force, --no-backup…)
+eam                    # = eam status: what has changed
+eam status --all       # everything, including up-to-date and not-installed addons
+eam update -n          # dry run: what would be copied, and how much
+eam update             # updates every addon that has a newer version
+eam update ace rhs     # only the addons whose name contains "ace" or "rhs"
+eam update --help      # all the options (--yes, --force, --no-backup…)
 ```
 
 ### What an update does
@@ -74,7 +74,7 @@ The logic lives in a library shared by both programs.
 | `src/sync.rs`                | GUID matching, updating, backup rotation       |
 | `src/fsutil.rs`              | recursive copy, cross-drive moves, sizes       |
 | `src/config.rs`              | TOML configuration file                        |
-| `src/bin/ram.rs`             | command line (`clap`)                          |
-| `src/bin/ram-gui/main.rs`    | window startup (`eframe`)                      |
-| `src/bin/ram-gui/app.rs`     | window contents (`egui`, `egui_extras`, `rfd`) |
-| `src/bin/ram-gui/worker.rs`  | updates on a thread, progress over a channel   |
+| `src/bin/eam.rs`             | command line (`clap`)                          |
+| `src/bin/eam-gui/main.rs`    | window startup (`eframe`)                      |
+| `src/bin/eam-gui/app.rs`     | window contents (`egui`, `egui_extras`, `rfd`) |
+| `src/bin/eam-gui/worker.rs`  | updates on a thread, progress over a channel   |

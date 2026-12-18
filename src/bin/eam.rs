@@ -1,8 +1,8 @@
-//! `ram` (enfusion Addon Manager) updates the addons of the Arma Reforger
+//! `eam` (Enfusion Addon Manager) updates the addons of the Arma Reforger
 //! Workbench from the folder where the game downloads Workshop mods.
 //!
-//! This is the command-line interface; `ram-gui` offers the same features in
-//! a window. Run `ram --help` for usage.
+//! This is the command-line interface; `eam-gui` offers the same features in
+//! a window. Run `eam --help` for usage.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,12 +19,12 @@ use enfusion_addon_manager::sync::{self, Backup, Comparison, Pair, Status};
 
 // Help texts are given with `about` and `help` attributes instead of doc
 // comments, which clap would otherwise display: the code comments can then
-// address developers without showing up in `ram --help`.
+// address developers without showing up in `eam --help`.
 
 // Command-line arguments.
 #[derive(Parser)]
 #[command(
-    name = "ram",
+    name = "eam",
     version,
     about = "Updates the Arma Enfusion Workbench addons from the game's mod folder \
              (matched by GUID, read from ServerData.json)."
@@ -52,7 +52,7 @@ enum Command {
     Update(UpdateArgs),
 }
 
-// Options of `ram config`.
+// Options of `eam config`.
 #[derive(Args)]
 struct ConfigArgs {
     #[arg(
@@ -84,7 +84,7 @@ struct ConfigArgs {
     keep_backups: Option<usize>,
 }
 
-// Options of `ram status`.
+// Options of `eam status`.
 #[derive(Args, Default)]
 struct StatusArgs {
     #[arg(
@@ -95,7 +95,7 @@ struct StatusArgs {
     all: bool,
 }
 
-// Options of `ram update`.
+// Options of `eam update`.
 #[derive(Args)]
 struct UpdateArgs {
     #[arg(
@@ -139,7 +139,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     let config = Config::load(&config_path)?;
 
-    // Without a subcommand, `ram` behaves like `ram status`.
+    // Without a subcommand, `eam` behaves like `eam status`.
     match cli
         .command
         .unwrap_or(Command::Status(StatusArgs::default()))
@@ -150,7 +150,7 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// `ram config`: applies the given options, saves, and shows the configuration.
+/// `eam config`: applies the given options, saves, and shows the configuration.
 fn cmd_config(mut config: Config, config_path: &Path, args: ConfigArgs) -> Result<()> {
     let changed = args.source.is_some()
         || args.target.is_some()
@@ -241,7 +241,7 @@ fn compare_folders(config: &Config) -> Result<Comparison> {
     Ok(comparison)
 }
 
-/// `ram status`: prints the addons that differ between the two folders.
+/// `eam status`: prints the addons that differ between the two folders.
 fn cmd_status(config: &Config, args: &StatusArgs) -> Result<()> {
     let comparison = compare_folders(config)?;
     println!();
@@ -279,10 +279,10 @@ fn cmd_status(config: &Config, args: &StatusArgs) -> Result<()> {
 
     println!("\nSummary: {}.", comparison.summary());
     if comparison.count(Status::UpdateAvailable) > 0 {
-        println!("Run `ram update` to apply the updates (`ram update -n` for a dry run).");
+        println!("Run `eam update` to apply the updates (`eam update -n` for a dry run).");
     }
     if !args.all {
-        println!("`ram status --all` also shows up-to-date and not installed addons.");
+        println!("`eam status --all` also shows up-to-date and not installed addons.");
     }
     Ok(())
 }
@@ -329,7 +329,7 @@ fn print_table(pairs: &[&Pair], only_in_source: &[Addon]) {
     }
 }
 
-/// `ram update`: selects the addons to update, shows the plan, asks for
+/// `eam update`: selects the addons to update, shows the plan, asks for
 /// confirmation and applies it.
 fn cmd_update(config: &Config, args: &UpdateArgs) -> Result<()> {
     let target_root = config.target()?;
@@ -406,7 +406,7 @@ fn select_updates<'a>(
                 selected.push((&pair.target, source));
             }
             (Some(_), Status::UpToDate) => up_to_date_count += 1,
-            // Without filters, `ram status` already reports the other cases.
+            // Without filters, `eam status` already reports the other cases.
             _ if !has_filters => {}
             (None, _) => println!("{name}: not in source, skipped."),
             (Some(_), status) => println!(

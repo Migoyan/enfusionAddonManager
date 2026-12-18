@@ -1,6 +1,6 @@
 name: Release
 
-# Builds ram.exe and ram-gui.exe and attaches them to an existing release,
+# Builds eam.exe and eam-gui.exe and attaches them to an existing release,
 # usually a draft:
 #   1. on GitHub, draft a release with a new tag, such as v1.0.0, matching the
 #      version in Cargo.toml;
@@ -74,7 +74,7 @@ jobs:
 
       - name: Attach the executables to the release
         run: |
-          for file in target/release/ram.exe target/release/ram-gui.exe; do
+          for file in target/release/eam.exe target/release/eam-gui.exe; do
             name=$(basename "$file")
             # Replace the copy attached by a previous run, if any.
             old_id=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets" \
