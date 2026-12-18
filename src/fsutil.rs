@@ -75,11 +75,11 @@ pub fn dir_size(path: &Path) -> io::Result<u64> {
     Ok(total_bytes)
 }
 
-/// Formats a size in bytes for display, for example `1,4 Go`.
+/// Formats a size in bytes for display, for example `1.4 GB`.
 ///
-/// Uses French units and a decimal comma, like the rest of the interface.
+/// Uses binary multiples (1 KB = 1024 bytes), like Windows Explorer.
 pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["o", "Ko", "Mo", "Go", "To"];
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut size = bytes as f64;
     let mut unit_index = 0;
     while size >= 1024.0 && unit_index < UNITS.len() - 1 {
@@ -87,9 +87,9 @@ pub fn human_size(bytes: u64) -> String {
         unit_index += 1;
     }
     if unit_index == 0 {
-        format!("{bytes} o")
+        format!("{bytes} B")
     } else {
-        format!("{size:.1} {}", UNITS[unit_index]).replace('.', ",")
+        format!("{size:.1} {}", UNITS[unit_index])
     }
 }
 
@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn human_size_formats() {
-        assert_eq!(human_size(512), "512 o");
-        assert_eq!(human_size(1536), "1,5 Ko");
-        assert_eq!(human_size(6_345_000_000), "5,9 Go");
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(6_345_000_000), "5.9 GB");
     }
 }

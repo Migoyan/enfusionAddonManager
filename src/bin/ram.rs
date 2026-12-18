@@ -2,7 +2,7 @@
 //! Workbench from the folder where the game downloads Workshop mods.
 //!
 //! This is the command-line interface; `ram-gui` offers the same features in
-//! a window. Run `ram --help` for usage. User-facing text is in French.
+//! a window. Run `ram --help` for usage.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -18,23 +18,23 @@ use enfusion_addon_manager::fsutil;
 use enfusion_addon_manager::sync::{self, Backup, Comparison, Pair, Status};
 
 // Help texts are given with `about` and `help` attributes instead of doc
-// comments, which clap would otherwise display: this keeps the interface in
-// French and the code comments in English.
+// comments, which clap would otherwise display: the code comments can then
+// address developers without showing up in `ram --help`.
 
 // Command-line arguments.
 #[derive(Parser)]
 #[command(
     name = "ram",
     version,
-    about = "Met à jour les addons du Workbench Arma enfusion depuis le dossier de mods du jeu \
-             (association par GUID, lu dans ServerData.json)."
+    about = "Updates the Arma Enfusion Workbench addons from the game's mod folder \
+             (matched by GUID, read from ServerData.json)."
 )]
 struct Cli {
     #[arg(
         long,
         global = true,
-        value_name = "FICHIER",
-        help = "Fichier de configuration [défaut : %APPDATA%\\reforger-addon-manager\\config.toml]"
+        value_name = "FILE",
+        help = "Configuration file [default: %APPDATA%\\enfusion-addon-manager\\config.toml]"
     )]
     config: Option<PathBuf>,
 
@@ -44,11 +44,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Affiche la configuration, ou la modifie si des options sont données")]
+    #[command(about = "Show the configuration, or change it if options are given")]
     Config(ConfigArgs),
-    #[command(about = "Compare les deux dossiers (commande par défaut)")]
+    #[command(about = "Compare the two folders (default command)")]
     Status(StatusArgs),
-    #[command(about = "Met à jour les addons de la cible depuis la source")]
+    #[command(about = "Update the target addons from the source")]
     Update(UpdateArgs),
 }
 
@@ -57,32 +57,29 @@ enum Command {
 struct ConfigArgs {
     #[arg(
         long,
-        value_name = "DOSSIER",
-        help = "Dossier où le jeu télécharge les mods"
+        value_name = "FOLDER",
+        help = "Folder where the game downloads mods"
     )]
     source: Option<PathBuf>,
     #[arg(
         long,
-        value_name = "DOSSIER",
-        help = "Dossier addons du Workbench, à mettre à jour"
+        value_name = "FOLDER",
+        help = "Workbench addons folder, to be updated"
     )]
     target: Option<PathBuf>,
     #[arg(
         long,
-        value_name = "DOSSIER",
+        value_name = "FOLDER",
         conflicts_with = "no_backup",
-        help = "Dossier où sauvegarder les anciennes versions"
+        help = "Folder where old versions are backed up"
     )]
     backup: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "Désactive la sauvegarde : les anciennes versions seront supprimées"
-    )]
+    #[arg(long, help = "Disable backups: old versions will be deleted")]
     no_backup: bool,
     #[arg(
         long,
         value_name = "N",
-        help = "Nombre de versions sauvegardées à garder par addon (0 = toutes)"
+        help = "Number of backed-up versions to keep per addon (0 = all)"
     )]
     keep_backups: Option<usize>,
 }
@@ -93,7 +90,7 @@ struct StatusArgs {
     #[arg(
         long,
         short,
-        help = "Affiche aussi les addons à jour, ceux qui ne sont pas installés et les dossiers ignorés"
+        help = "Also show up-to-date addons, addons not installed and ignored folders"
     )]
     all: bool,
 }
@@ -103,26 +100,23 @@ struct StatusArgs {
 struct UpdateArgs {
     #[arg(
         value_name = "ADDON",
-        help = "Addons à traiter : GUID, nom de dossier ou morceau du nom [défaut : tous]"
+        help = "Addons to update: GUID, folder name or part of the name [default: all]"
     )]
     filters: Vec<String>,
     #[arg(
         long,
         short = 'n',
-        help = "Montre ce qui serait fait, sans rien modifier"
+        help = "Show what would be done, without changing anything"
     )]
     dry_run: bool,
-    #[arg(long, short, help = "Ne demande pas de confirmation")]
+    #[arg(long, short, help = "Don't ask for confirmation")]
     yes: bool,
     #[arg(
         long,
-        help = "Recopie aussi les addons à jour, plus récents que la source ou de version inconnue"
+        help = "Also copy addons that are up to date, newer than the source or of unknown version"
     )]
     force: bool,
-    #[arg(
-        long,
-        help = "Ne sauvegarde pas les anciennes versions pour cette fois"
-    )]
+    #[arg(long, help = "Don't back up the old versions this time")]
     no_backup: bool,
 }
 
@@ -131,7 +125,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // The alternate format prints the whole chain of causes.
-            eprintln!("Erreur : {err:#}");
+            eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -183,7 +177,7 @@ fn cmd_config(mut config: Config, config_path: &Path, args: ConfigArgs) -> Resul
 
     if changed {
         config.save(config_path)?;
-        println!("Configuration enregistrée.");
+        println!("Configuration saved.");
     }
     show_config(&config, config_path);
     Ok(())
@@ -196,7 +190,7 @@ fn cmd_config(mut config: Config, config_path: &Path, args: ConfigArgs) -> Resul
 /// Returns an error if `dir` is not an existing folder.
 fn existing_dir(dir: &Path) -> Result<PathBuf> {
     if !dir.is_dir() {
-        bail!("{} n'est pas un dossier existant", dir.display());
+        bail!("{} is not an existing folder", dir.display());
     }
     Ok(std::path::absolute(dir)?)
 }
@@ -205,21 +199,21 @@ fn existing_dir(dir: &Path) -> Result<PathBuf> {
 fn show_config(config: &Config, config_path: &Path) {
     let describe = |dir: &Option<PathBuf>| match dir {
         Some(dir) => dir.display().to_string(),
-        None => "(non configuré)".to_string(),
+        None => "(not configured)".to_string(),
     };
-    println!("Fichier de configuration : {}", config_path.display());
-    println!("  source     : {}", describe(&config.source));
-    println!("  cible      : {}", describe(&config.target));
+    println!("Configuration file: {}", config_path.display());
+    println!("  source: {}", describe(&config.source));
+    println!("  target: {}", describe(&config.target));
     match &config.backup {
         Some(dir) => {
             let kept = match config.keep_backups {
-                0 => "toutes les versions".to_string(),
+                0 => "all versions".to_string(),
                 1 => "1 version".to_string(),
                 count => format!("{count} versions"),
             };
-            println!("  sauvegarde : {} (garde {kept} par addon)", dir.display());
+            println!("  backup: {} (keeps {kept} per addon)", dir.display());
         }
-        None => println!("  sauvegarde : désactivée"),
+        None => println!("  backup: disabled"),
     }
 }
 
@@ -235,12 +229,12 @@ fn compare_folders(config: &Config) -> Result<Comparison> {
     let target_dir = config.target()?;
     let comparison = sync::compare_dirs(source_dir, target_dir)?;
     println!(
-        "Source : {} ({} addons)",
+        "Source: {} ({} addons)",
         source_dir.display(),
         comparison.source_count()
     );
     println!(
-        "Cible  : {} ({} addons)",
+        "Target: {} ({} addons)",
         target_dir.display(),
         comparison.pairs.len()
     );
@@ -258,14 +252,14 @@ fn cmd_status(config: &Config, args: &StatusArgs) -> Result<()> {
         .filter(|pair| args.all || pair.status != Status::UpToDate)
         .collect();
     if shown.is_empty() {
-        println!("Tous les addons sont à jour.");
+        println!("All addons are up to date.");
     } else {
         print_table(&shown, &comparison.only_in_source);
     }
 
     if args.all {
         if !comparison.only_in_source.is_empty() {
-            println!("\nPrésents uniquement dans la source (non installés) :");
+            println!("\nOnly in the source (not installed):");
             for addon in &comparison.only_in_source {
                 println!(
                     "  {} {}  [{}]",
@@ -276,21 +270,19 @@ fn cmd_status(config: &Config, args: &StatusArgs) -> Result<()> {
             }
         }
         if !comparison.ignored_in_target.is_empty() {
-            println!("\nDossiers ignorés dans la cible :");
+            println!("\nIgnored folders in the target:");
             for folder in &comparison.ignored_in_target {
                 println!("  {} ({})", folder.dir_name, folder.reason);
             }
         }
     }
 
-    println!("\nRésumé : {}.", comparison.summary());
+    println!("\nSummary: {}.", comparison.summary());
     if comparison.count(Status::UpdateAvailable) > 0 {
-        println!(
-            "Lancez `ram update` pour appliquer les mises à jour (`ram update -n` pour simuler)."
-        );
+        println!("Run `ram update` to apply the updates (`ram update -n` for a dry run).");
     }
     if !args.all {
-        println!("`ram status --all` affiche aussi les addons à jour et non installés.");
+        println!("`ram status --all` also shows up-to-date and not installed addons.");
     }
     Ok(())
 }
@@ -307,7 +299,7 @@ fn print_table(pairs: &[&Pair], only_in_source: &[Addon]) {
 
     println!(
         "{:<20}  {:<name_width$}  {:>10}  {:>10}",
-        "ÉTAT", "ADDON", "CIBLE", "SOURCE"
+        "STATUS", "ADDON", "TARGET", "SOURCE"
     );
     for pair in pairs {
         let source_version = pair.source.as_ref().map_or("-", version_text);
@@ -327,7 +319,7 @@ fn print_table(pairs: &[&Pair], only_in_source: &[Addon]) {
                 .find(|addon| addon.name.eq_ignore_ascii_case(&pair.target.name));
             if let Some(same_name_addon) = same_name_addon {
                 println!(
-                    "{:<20}  ↳ même nom dans la source mais autre GUID : {} (version {})",
+                    "{:<20}  ↳ same name in the source but another GUID: {} (version {})",
                     "",
                     same_name_addon.dir_name,
                     version_text(same_name_addon),
@@ -346,7 +338,7 @@ fn cmd_update(config: &Config, args: &UpdateArgs) -> Result<()> {
 
     let selected = select_updates(&comparison, args);
     if selected.is_empty() {
-        println!("Rien à mettre à jour.");
+        println!("Nothing to update.");
         return Ok(());
     }
 
@@ -358,11 +350,11 @@ fn cmd_update(config: &Config, args: &UpdateArgs) -> Result<()> {
     print_plan(&selected, backup.as_ref())?;
 
     if args.dry_run {
-        println!("\nSimulation : rien n'a été modifié.");
+        println!("\nDry run: nothing was changed.");
         return Ok(());
     }
-    if !args.yes && !confirm("\nContinuer ?")? {
-        println!("Annulé.");
+    if !args.yes && !confirm("\nContinue?")? {
+        println!("Cancelled.");
         return Ok(());
     }
     println!();
@@ -398,7 +390,7 @@ fn select_updates<'a>(
                 }
             }
             if !filter_matched {
-                println!("Aucun addon de la cible ne correspond à « {filter} ».");
+                println!("No addon in the target matches \"{filter}\".");
             }
         }
     } else {
@@ -416,15 +408,17 @@ fn select_updates<'a>(
             (Some(_), Status::UpToDate) => up_to_date_count += 1,
             // Without filters, `ram status` already reports the other cases.
             _ if !has_filters => {}
-            (None, _) => println!("{name} : absent de la source, ignoré."),
+            (None, _) => println!("{name}: not in source, skipped."),
             (Some(_), status) => println!(
-                "{name} : {}, ignoré (--force pour le recopier quand même).",
+                "{name}: {}, skipped (--force to copy it anyway).",
                 status.label()
             ),
         }
     }
     if has_filters && up_to_date_count > 0 {
-        println!("{up_to_date_count} addon(s) déjà à jour, ignoré(s) (--force pour les recopier).");
+        println!(
+            "{up_to_date_count} addon(s) already up to date, skipped (--force to copy them anyway)."
+        );
     }
     selected
 }
@@ -435,7 +429,7 @@ fn select_updates<'a>(
 ///
 /// Returns an error if the size of a source addon cannot be computed.
 fn print_plan(selected: &[(&Addon, &Addon)], backup: Option<&Backup>) -> Result<()> {
-    println!("{} addon(s) à mettre à jour :", selected.len());
+    println!("{} addon(s) to update:", selected.len());
     let mut total_bytes = 0;
     for (target, source) in selected {
         let size_bytes = fsutil::dir_size(&source.path)?;
@@ -448,13 +442,13 @@ fn print_plan(selected: &[(&Addon, &Addon)], backup: Option<&Backup>) -> Result<
             fsutil::human_size(size_bytes),
         );
     }
-    println!("Total à copier : {}", fsutil::human_size(total_bytes));
+    println!("Total to copy: {}", fsutil::human_size(total_bytes));
     match backup {
         Some(backup) => println!(
-            "Les anciennes versions seront sauvegardées dans {}",
+            "Old versions will be backed up to {}",
             backup.root.display()
         ),
-        None => println!("Pas de sauvegarde : les anciennes versions seront supprimées."),
+        None => println!("No backup: old versions will be deleted."),
     }
     Ok(())
 }
@@ -480,26 +474,23 @@ fn apply_updates(
         let started_at = Instant::now();
         match sync::update_addon(target, source, target_root, backup) {
             Ok(warning) => {
-                let seconds = format!("{:.1}", started_at.elapsed().as_secs_f64());
-                println!("ok ({} s)", seconds.replace('.', ","));
+                let seconds = started_at.elapsed().as_secs_f64();
+                println!("ok ({seconds:.1} s)");
                 if let Some(warning) = warning {
-                    println!("      attention : {warning}");
+                    println!("      warning: {warning}");
                 }
             }
             Err(err) => {
                 failure_count += 1;
-                println!("ÉCHEC\n      {err:#}");
+                println!("FAILED\n      {err:#}");
             }
         }
     }
 
     if failure_count > 0 {
-        bail!(
-            "{failure_count} mise(s) à jour sur {} en échec",
-            selected.len()
-        );
+        bail!("{failure_count} of {} update(s) failed", selected.len());
     }
-    println!("\nTerminé.");
+    println!("\nDone.");
     Ok(())
 }
 
@@ -518,14 +509,11 @@ fn matches_filter(addon: &Addon, filter: &str) -> bool {
 ///
 /// Returns an error if the terminal cannot be written to or read from.
 fn confirm(question: &str) -> Result<bool> {
-    print!("{question} [o/N] ");
+    print!("{question} [y/N] ");
     io::stdout().flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_lowercase().as_str(),
-        "o" | "oui" | "y" | "yes"
-    ))
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
 /// Returns the version of `addon`, or `?` if it is unknown.

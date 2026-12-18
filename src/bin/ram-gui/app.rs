@@ -155,7 +155,7 @@ impl App {
 
         let (Some(source_dir), Some(target_dir)) = (&self.config.source, &self.config.target)
         else {
-            self.load_error = Some("Choisissez le dossier source et le dossier cible.".to_string());
+            self.load_error = Some("Choose the source folder and the target folder.".to_string());
             return;
         };
         match sync::compare_dirs(source_dir, target_dir) {
@@ -213,7 +213,7 @@ impl App {
         let total_bytes = jobs.iter().map(|job| job.size_bytes).sum();
 
         self.log.push(LogLine::info(format!(
-            "Mise à jour de {job_count} addon(s), {} à copier…",
+            "Updating {job_count} addon(s), {} to copy…",
             human_size(total_bytes)
         )));
         let receiver = worker::spawn(
@@ -249,15 +249,15 @@ impl App {
                 }) => {
                     running.finished_count += 1;
                     running.finished_bytes += size_bytes;
-                    let seconds = format!("{:.1}", duration.as_secs_f64()).replace('.', ",");
+                    let seconds = format!("{:.1}", duration.as_secs_f64());
                     let line = match outcome {
                         Outcome::Updated => LogLine::info(format!("✔ {name} ({seconds} s)")),
                         Outcome::UpdatedWithWarning(warning) => {
-                            LogLine::error(format!("✔ {name} ({seconds} s), attention : {warning}"))
+                            LogLine::error(format!("✔ {name} ({seconds} s), warning: {warning}"))
                         }
                         Outcome::Failed(error) => {
                             running.failure_count += 1;
-                            LogLine::error(format!("✖ {name} : {error}"))
+                            LogLine::error(format!("✖ {name}: {error}"))
                         }
                     };
                     self.log.push(line);
@@ -269,12 +269,9 @@ impl App {
         }
 
         let summary = match running.failure_count {
-            0 => LogLine::info(format!(
-                "Terminé : {} addon(s) mis à jour.",
-                running.job_count
-            )),
+            0 => LogLine::info(format!("Done: {} addon(s) updated.", running.job_count)),
             failure_count => LogLine::error(format!(
-                "Terminé : {failure_count} échec(s) sur {} addon(s).",
+                "Done: {failure_count} of {} addon(s) failed.",
                 running.job_count
             )),
         };
@@ -291,9 +288,9 @@ impl App {
                 .num_columns(3)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label("Source (mods du jeu)");
+                    ui.label("Source (game mods)");
                     ui.label(path_text(self.config.source.as_deref()));
-                    if ui.button("Choisir…").clicked()
+                    if ui.button("Browse…").clicked()
                         && let Some(dir) = pick_folder(self.config.source.as_deref())
                     {
                         self.config.source = Some(dir);
@@ -302,9 +299,9 @@ impl App {
                     }
                     ui.end_row();
 
-                    ui.label("Cible (Workbench)");
+                    ui.label("Target (Workbench)");
                     ui.label(path_text(self.config.target.as_deref()));
-                    if ui.button("Choisir…").clicked()
+                    if ui.button("Browse…").clicked()
                         && let Some(dir) = pick_folder(self.config.target.as_deref())
                     {
                         self.config.target = Some(dir);
@@ -315,8 +312,8 @@ impl App {
 
                     let mut backup_enabled = self.config.backup.is_some();
                     if ui
-                        .checkbox(&mut backup_enabled, "Sauvegarde")
-                        .on_hover_text("Ranger l'ancienne version de chaque addon mis à jour")
+                        .checkbox(&mut backup_enabled, "Backup")
+                        .on_hover_text("Keep the old version of each updated addon")
                         .changed()
                     {
                         self.set_backup_enabled(backup_enabled);
@@ -324,25 +321,26 @@ impl App {
                     let backup_text = match &self.config.backup {
                         Some(dir) => RichText::new(dir.display().to_string()),
                         None => {
-                            RichText::new("désactivée : les anciennes versions seront supprimées")
-                                .color(ORANGE)
+                            RichText::new("disabled: old versions will be deleted").color(ORANGE)
                         }
                     };
                     ui.label(backup_text);
                     ui.horizontal(|ui| {
-                        if ui.button("Choisir…").clicked()
+                        if ui.button("Browse…").clicked()
                             && let Some(dir) = pick_folder(self.config.backup.as_deref())
                         {
                             self.last_backup_dir = Some(dir.clone());
                             self.config.backup = Some(dir);
                             self.save_config();
                         }
-                        ui.label("Versions gardées");
+                        ui.label("Versions kept");
                         let keep =
                             egui::DragValue::new(&mut self.config.keep_backups).range(0..=99);
                         if ui
                             .add_enabled(self.config.backup.is_some(), keep)
-                            .on_hover_text("Nombre de versions sauvegardées par addon (0 = toutes)")
+                            .on_hover_text(
+                                "Number of backed-up versions to keep per addon (0 = all)",
+                            )
                             .changed()
                         {
                             self.save_config();
@@ -356,14 +354,14 @@ impl App {
 
     fn table_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Filtre");
+            ui.label("Filter");
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("nom ou GUID")
+                    .hint_text("name or GUID")
                     .desired_width(220.0),
             );
-            ui.checkbox(&mut self.show_up_to_date, "Afficher les addons à jour");
-            let refresh_button = egui::Button::new("Actualiser");
+            ui.checkbox(&mut self.show_up_to_date, "Show up-to-date addons");
+            let refresh_button = egui::Button::new("Refresh");
             if ui
                 .add_enabled(self.running.is_none(), refresh_button)
                 .clicked()
@@ -393,11 +391,11 @@ impl App {
             .any(|row| row.is_visible(&filter, show_up_to_date))
         {
             let message = if self.rows.is_empty() {
-                "Aucun addon dans le dossier cible."
+                "No addons in the target folder."
             } else if !filter.is_empty() {
-                "Aucun addon ne correspond au filtre."
+                "No addon matches the filter."
             } else {
-                "Tous les addons sont à jour."
+                "All addons are up to date."
             };
             ui.add_space(12.0);
             ui.label(message);
@@ -419,7 +417,7 @@ impl App {
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(70.0))
             .header(22.0, |mut header| {
-                for title in ["", "Addon", "État", "Cible", "Source", "Taille"] {
+                for title in ["", "Addon", "Status", "Target", "Source", "Size"] {
                     header.col(|ui| {
                         ui.strong(title);
                     });
@@ -472,7 +470,7 @@ impl App {
                 let position = (running.finished_count + 1).min(running.job_count);
                 let current_name = running.current_name.as_deref().unwrap_or("");
                 ui.label(format!(
-                    "{position} / {} : {current_name}",
+                    "{position} / {}: {current_name}",
                     running.job_count
                 ));
             });
@@ -486,25 +484,25 @@ impl App {
             let selected_bytes: u64 = selected_rows.map(|row| row.size_bytes).sum();
 
             ui.horizontal(|ui| {
-                if ui.button("Cocher les mises à jour").clicked() {
+                if ui.button("Select updates").clicked() {
                     for row in &mut self.rows {
                         row.selected = row.status == Status::UpdateAvailable;
                     }
                 }
-                if ui.button("Tout décocher").clicked() {
+                if ui.button("Deselect all").clicked() {
                     for row in &mut self.rows {
                         row.selected = false;
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let update_button = egui::Button::new(
-                        RichText::new(format!("Mettre à jour ({selected_count})")).strong(),
+                        RichText::new(format!("Update ({selected_count})")).strong(),
                     );
                     if ui.add_enabled(selected_count > 0, update_button).clicked() {
                         self.confirming = true;
                     }
                     ui.label(format!(
-                        "{selected_count} sélectionné(s), {}",
+                        "{selected_count} selected, {}",
                         human_size(selected_bytes)
                     ));
                 });
@@ -538,18 +536,15 @@ impl App {
         let mut start_requested = false;
         let mut cancel_requested = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm_update")).show(context, |ui| {
-            ui.heading(format!("Mettre à jour {} addon(s) ?", selected.len()));
-            ui.label(format!("{} à copier.", human_size(total_bytes)));
+            ui.heading(format!("Update {} addon(s)?", selected.len()));
+            ui.label(format!("{} to copy.", human_size(total_bytes)));
             if let Some(dir) = &self.config.backup {
                 ui.label(format!(
-                    "Les anciennes versions seront sauvegardées dans {}.",
+                    "Old versions will be backed up to {}.",
                     dir.display()
                 ));
             } else {
-                ui.label(
-                    RichText::new("Pas de sauvegarde : les anciennes versions seront supprimées.")
-                        .color(ORANGE),
-                );
+                ui.label(RichText::new("No backup: old versions will be deleted.").color(ORANGE));
             }
             ui.separator();
             egui::ScrollArea::vertical()
@@ -567,10 +562,10 @@ impl App {
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Mettre à jour").strong()).clicked() {
+                if ui.button(RichText::new("Update").strong()).clicked() {
                     start_requested = true;
                 }
-                if ui.button("Annuler").clicked() {
+                if ui.button("Cancel").clicked() {
                     cancel_requested = true;
                 }
             });
@@ -594,7 +589,7 @@ impl eframe::App for App {
         if self.running.is_some() && context.input(|input| input.viewport().close_requested()) {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.log.push(LogLine::error(
-                "Une mise à jour est en cours : attendez la fin avant de fermer.".to_string(),
+                "An update is running: wait for it to finish before closing.".to_string(),
             ));
         }
     }
@@ -622,7 +617,7 @@ fn pick_folder(current: Option<&Path>) -> Option<PathBuf> {
 fn path_text(dir: Option<&Path>) -> RichText {
     match dir {
         Some(dir) => RichText::new(dir.display().to_string()),
-        None => RichText::new("(non choisi)").color(ORANGE),
+        None => RichText::new("(not set)").color(ORANGE),
     }
 }
 

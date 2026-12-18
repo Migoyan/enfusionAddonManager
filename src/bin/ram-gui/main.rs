@@ -2,7 +2,7 @@
 //!
 //! It offers the same features as the `ram` command-line tool: compare the
 //! source and target folders, tick the addons to update, and update them with
-//! a backup of the previous versions. User-facing text is in French.
+//! a backup of the previous versions.
 
 // Release builds run without the console window that Windows opens by default.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]

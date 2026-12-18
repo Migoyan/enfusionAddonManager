@@ -10,8 +10,6 @@ Addons in the two folders are matched by their **GUID** (the `id` field of
 `ServerData.json`), not by their name: two mods can have the same name (for
 example two releases of "BUSHWAR Alouette III") without being the same mod.
 
-Both programs display their interface and messages in French.
-
 ## Build and install
 
 ```powershell
@@ -27,11 +25,10 @@ cargo test                     # runs the tests
 
 1. At the top, choose the source folder, the target folder and, if needed, the
    backup folder. The settings are saved automatically.
-2. The table lists the addons that differ (tick "Afficher les addons à jour",
-   show up-to-date addons, to see them all). Available updates are ticked by
-   default.
-3. "Mettre à jour" (Update) shows a summary, then runs the copies in the
-   background. The log at the bottom shows the result for each addon.
+2. The table lists the addons that differ (tick "Show up-to-date addons" to see
+   them all). Available updates are ticked by default.
+3. "Update" shows a summary, then runs the copies in the background. The log at
+   the bottom shows the result for each addon.
 
 The window refuses to close while an update is running.
 
@@ -39,7 +36,7 @@ The window refuses to close while an update is running.
 
 ```powershell
 # Once and for all (same file as the window:
-# %APPDATA%\reforger-addon-manager\config.toml)
+# %APPDATA%\enfusion-addon-manager\config.toml)
 ram config --source "G:\reforgerMods\addons" `
            --target "C:\Users\...\ArmaReforgerWorkbench\addons" `
            --backup "C:\Users\...\ReforgerAddonsBackup" --keep-backups 1

@@ -54,7 +54,7 @@ impl Config {
     /// Returns an error if the `APPDATA` environment variable is not set.
     pub fn default_path() -> Result<PathBuf> {
         let appdata = std::env::var_os("APPDATA")
-            .ok_or_else(|| anyhow!("variable APPDATA absente : précisez --config <fichier>"))?;
+            .ok_or_else(|| anyhow!("APPDATA variable not set: use --config <file>"))?;
         Ok(PathBuf::from(appdata)
             .join("enfusion-addon-manager")
             .join("config.toml"))
@@ -71,8 +71,8 @@ impl Config {
             return Ok(Config::default());
         }
         let text =
-            fs::read_to_string(path).with_context(|| format!("lecture de {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("{} est mal formé", path.display()))
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("{} is malformed", path.display()))
     }
 
     /// Writes the configuration to `path`, creating its folder if needed.
@@ -85,7 +85,7 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)?;
-        fs::write(path, text).with_context(|| format!("écriture de {}", path.display()))
+        fs::write(path, text).with_context(|| format!("writing {}", path.display()))
     }
 
     /// Returns the source folder.
@@ -96,7 +96,7 @@ impl Config {
     pub fn source(&self) -> Result<&Path> {
         self.source
             .as_deref()
-            .ok_or_else(|| anyhow!("dossier source non configuré : ram config --source <dossier>"))
+            .ok_or_else(|| anyhow!("source folder not configured: ram config --source <folder>"))
     }
 
     /// Returns the target folder.
@@ -107,7 +107,7 @@ impl Config {
     pub fn target(&self) -> Result<&Path> {
         self.target
             .as_deref()
-            .ok_or_else(|| anyhow!("dossier cible non configuré : ram config --target <dossier>"))
+            .ok_or_else(|| anyhow!("target folder not configured: ram config --target <folder>"))
     }
 
     /// Returns the backup settings, or `None` if backups are disabled.

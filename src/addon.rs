@@ -74,7 +74,7 @@ struct Revision {
 /// Returns an error if `root` cannot be listed.
 pub fn scan_dir(root: &Path) -> Result<Scan> {
     let entries =
-        fs::read_dir(root).with_context(|| format!("lecture du dossier {}", root.display()))?;
+        fs::read_dir(root).with_context(|| format!("reading folder {}", root.display()))?;
 
     let mut scan = Scan::default();
     for entry in entries {
@@ -92,7 +92,7 @@ pub fn scan_dir(root: &Path) -> Result<Scan> {
             Ok(Some(addon)) => scan.addons.push(addon),
             Ok(None) => scan.ignored.push(Ignored {
                 dir_name,
-                reason: "pas de ServerData.json".to_string(),
+                reason: "no ServerData.json".to_string(),
             }),
             // One broken addon must not prevent the others from being listed.
             Err(err) => scan.ignored.push(Ignored {
@@ -119,10 +119,10 @@ fn read_addon(path: &Path, dir_name: &str) -> Result<Option<Addon>> {
         return Ok(None);
     }
 
-    let text = fs::read_to_string(&file).context("lecture de ServerData.json")?;
+    let text = fs::read_to_string(&file).context("reading ServerData.json")?;
     // serde_json rejects the UTF-8 byte order mark that some editors add.
     let text = text.trim_start_matches('\u{feff}');
-    let data: ServerData = serde_json::from_str(text).context("ServerData.json illisible")?;
+    let data: ServerData = serde_json::from_str(text).context("invalid ServerData.json")?;
 
     let version = data.revision.and_then(|revision| revision.version);
     let name = data.name.unwrap_or_else(|| dir_name.to_string());

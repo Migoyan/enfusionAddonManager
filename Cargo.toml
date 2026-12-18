@@ -2,7 +2,7 @@
 name = "enfusion-addon-manager"
 version = "0.1.0"
 edition = "2024"
-description = "Met à jour les addons du Workbench Enfusion de Bohemia Interactive à partir du dossier de mods du jeu"
+description = "Updates the Bohemia Interactive Enfusion Workbench addons from the game's mod folder"
 
 [dependencies]
 anyhow = "1.0.105"

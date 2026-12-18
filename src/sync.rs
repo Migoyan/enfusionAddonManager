@@ -32,11 +32,11 @@ impl Status {
     /// Returns the label shown to the user.
     pub fn label(self) -> &'static str {
         match self {
-            Status::UpdateAvailable => "mise à jour",
-            Status::SourceOlder => "source plus ancienne",
-            Status::Unknown => "version inconnue",
-            Status::MissingInSource => "absent de la source",
-            Status::UpToDate => "à jour",
+            Status::UpdateAvailable => "update available",
+            Status::SourceOlder => "source is older",
+            Status::Unknown => "unknown version",
+            Status::MissingInSource => "not in source",
+            Status::UpToDate => "up to date",
         }
     }
 }
@@ -80,31 +80,31 @@ impl Comparison {
     }
 
     /// Returns a one-line summary of the comparison, such as
-    /// `43 mises à jour disponibles, 55 à jour, 39 non installés`.
+    /// `43 updates available, 55 up to date, 39 not installed`.
     pub fn summary(&self) -> String {
         let counts = [
             (
                 self.count(Status::UpdateAvailable),
-                "mise à jour disponible",
-                "mises à jour disponibles",
+                "update available",
+                "updates available",
             ),
-            (self.count(Status::UpToDate), "à jour", "à jour"),
+            (self.count(Status::UpToDate), "up to date", "up to date"),
             (
                 self.count(Status::SourceOlder),
-                "plus récent que la source",
-                "plus récents que la source",
+                "newer than the source",
+                "newer than the source",
             ),
             (
                 self.count(Status::Unknown),
-                "version inconnue",
-                "versions inconnues",
+                "unknown version",
+                "unknown versions",
             ),
             (
                 self.count(Status::MissingInSource),
-                "absent de la source",
-                "absents de la source",
+                "not in source",
+                "not in source",
             ),
-            (self.only_in_source.len(), "non installé", "non installés"),
+            (self.only_in_source.len(), "not installed", "not installed"),
         ];
         let parts: Vec<String> = counts
             .into_iter()
@@ -127,7 +127,7 @@ impl Comparison {
 /// cannot be listed.
 pub fn compare_dirs(source_dir: &Path, target_dir: &Path) -> Result<Comparison> {
     if is_same_dir(source_dir, target_dir) {
-        bail!("la source et la cible sont le même dossier");
+        bail!("the source and the target are the same folder");
     }
     let source = scan_dir(source_dir)?;
     let target = scan_dir(target_dir)?;
@@ -219,19 +219,19 @@ impl Backup {
         let addon_backup_dir = self.root.join(&addon.dir_name);
         let version = match &addon.version {
             Some(version) => sanitize(version),
-            None => "inconnue".to_string(),
+            None => "unknown".to_string(),
         };
         let destination = addon_backup_dir.join(&version);
 
         if destination.exists() {
             // This version was backed up before; the new copy replaces it.
             fs::remove_dir_all(&destination)
-                .with_context(|| format!("suppression de {}", destination.display()))?;
+                .with_context(|| format!("deleting {}", destination.display()))?;
         }
         fs::create_dir_all(&addon_backup_dir)
-            .with_context(|| format!("création de {}", addon_backup_dir.display()))?;
+            .with_context(|| format!("creating {}", addon_backup_dir.display()))?;
         fsutil::move_dir(old_version_dir, &destination)
-            .with_context(|| format!("déplacement vers {}", destination.display()))?;
+            .with_context(|| format!("moving to {}", destination.display()))?;
 
         self.prune(&addon_backup_dir, &version)?;
         Ok(destination)
@@ -265,8 +265,7 @@ impl Backup {
         let remove_count = other_versions.len().saturating_sub(self.keep - 1);
         for name in &other_versions[..remove_count] {
             let path = addon_backup_dir.join(name);
-            fs::remove_dir_all(&path)
-                .with_context(|| format!("suppression de {}", path.display()))?;
+            fs::remove_dir_all(&path).with_context(|| format!("deleting {}", path.display()))?;
         }
         Ok(())
     }
@@ -321,35 +320,33 @@ pub fn update_addon(
 
     if final_dir != target.path && final_dir.exists() {
         // The addon folder was renamed upstream and its new name is taken.
-        bail!("{} existe déjà", final_dir.display());
+        bail!("{} already exists", final_dir.display());
     }
     if old_version_dir.exists() {
         // Left by a previous run whose backup failed: it may hold the only
         // copy of an old version, so it is never deleted automatically.
         bail!(
-            "le dossier {} existe encore : vérifiez son contenu puis supprimez-le",
+            "the folder {} is still there: check its content, then delete it",
             old_version_dir.display()
         );
     }
     if staging_dir.exists() {
         // Left by an interrupted copy, so it holds nothing worth keeping.
         fs::remove_dir_all(&staging_dir)
-            .with_context(|| format!("suppression de {}", staging_dir.display()))?;
+            .with_context(|| format!("deleting {}", staging_dir.display()))?;
     }
 
     // Step 1: copy the new version next to the old one.
     if let Err(err) = fsutil::copy_dir(&source.path, &staging_dir) {
         // Best-effort cleanup: the copy error is the one worth reporting.
         let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err).context("copie de la nouvelle version");
+        return Err(err).context("copying the new version");
     }
 
     // Step 2: move the old version aside.
     if let Err(err) = fs::rename(&target.path, &old_version_dir) {
         let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err).context(
-            "impossible de déplacer l'ancienne version (un fichier est-il ouvert dans le Workbench ?)",
-        );
+        return Err(err).context("cannot move the old version (is a file open in the Workbench?)");
     }
 
     // Step 3: put the new version in place.
@@ -357,7 +354,7 @@ pub fn update_addon(
         // Restore the old version before giving up.
         let _ = fs::rename(&old_version_dir, &target.path);
         let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err).context("mise en place de la nouvelle version");
+        return Err(err).context("putting the new version in place");
     }
 
     // Step 4: back up or delete the old version.
@@ -365,14 +362,14 @@ pub fn update_addon(
         Some(backup) => match backup.store(&old_version_dir, target) {
             Ok(_) => None,
             Err(err) => Some(format!(
-                "sauvegarde impossible ({err:#}) ; l'ancienne version est restée dans {}",
+                "backup failed ({err:#}); the old version was left in {}",
                 old_version_dir.display()
             )),
         },
         None => match fs::remove_dir_all(&old_version_dir) {
             Ok(()) => None,
             Err(err) => Some(format!(
-                "suppression de {} impossible : {err}",
+                "cannot delete {}: {err}",
                 old_version_dir.display()
             )),
         },
@@ -450,7 +447,7 @@ mod tests {
         assert_eq!(comparison.source_count(), 3);
         assert_eq!(
             comparison.summary(),
-            "1 mise à jour disponible, 1 à jour, 1 absent de la source, 1 non installé"
+            "1 update available, 1 up to date, 1 not in source, 1 not installed"
         );
     }
 
