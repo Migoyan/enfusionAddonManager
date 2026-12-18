@@ -1,0 +1,67 @@
+name: Release
+
+# Builds ram.exe and ram-gui.exe and attaches them to an existing release,
+# usually a draft:
+#   1. on GitHub, draft a release with a new tag, such as v1.0.0, matching the
+#      version in Cargo.toml;
+#   2. in the Actions tab, run this workflow with that tag;
+#   3. check the executables attached to the draft, then publish it.
+# A draft's tag only exists once the release is published: the workflow points
+# it at the commit it built, so the published tag matches the executables.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release, for example v1.0.0
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      # The input is passed through the environment rather than written into
+      # the scripts, so that it cannot inject shell commands.
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the tag against Cargo.toml
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::Tag $TAG does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Check that the release exists
+        run: gh release view "$TAG" --json name,isDraft
+
+      - name: Install the latest stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        # .cargo/config.toml links the C runtime statically.
+        run: cargo build --release --locked
+
+      - name: Attach the executables to the release
+        run: gh release upload "$TAG" target/release/ram.exe target/release/ram-gui.exe --clobber
+
+      - name: Point the draft's tag at the built commit
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh release edit "$TAG" --target "$GITHUB_SHA"
+          fi
