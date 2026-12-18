@@ -4,7 +4,8 @@ name: Release
 # usually a draft:
 #   1. on GitHub, draft a release with a new tag, such as v1.0.0, matching the
 #      version in Cargo.toml;
-#   2. in the Actions tab, run this workflow with that tag;
+#   2. in the Actions tab, run this workflow with that tag, spelled exactly as
+#      in the release;
 #   3. check the executables attached to the draft, then publish it.
 # A draft's tag only exists once the release is published: the workflow points
 # it at the commit it built, so the published tag matches the executables.
@@ -13,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag of the release, for example v1.0.0
+        description: Tag of the release, exactly as in the release (for example v1.0.0)
         required: true
 
 permissions:
@@ -42,8 +43,22 @@ jobs:
             exit 1
           fi
 
-      - name: Check that the release exists
-        run: gh release view "$TAG" --json name,isDraft
+      - name: Find the release
+        # The REST list includes drafts for a token with write access, which
+        # `gh release view <tag>` does not reliably find. The release is then
+        # addressed by its id in every later step.
+        run: |
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | [.id, .tag_name, (if .draft then "draft" else "published" end)] | @tsv')
+          id=$(printf '%s\n' "$releases" | awk -F '\t' -v tag="$TAG" '$2 == tag { print $1; exit }')
+          if [ -z "$id" ]; then
+            echo "::error::No release has the tag $TAG"
+            echo "Releases found (id, tag, state):"
+            printf '%s\n' "${releases:-(none)}"
+            exit 1
+          fi
+          echo "Release $id found for $TAG"
+          echo "RELEASE_ID=$id" >> "$GITHUB_ENV"
 
       - name: Install the latest stable Rust
         run: |
@@ -58,10 +73,24 @@ jobs:
         run: cargo build --release --locked
 
       - name: Attach the executables to the release
-        run: gh release upload "$TAG" target/release/ram.exe target/release/ram-gui.exe --clobber
+        run: |
+          for file in target/release/ram.exe target/release/ram-gui.exe; do
+            name=$(basename "$file")
+            # Replace the copy attached by a previous run, if any.
+            old_id=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID/assets" \
+              --jq ".[] | select(.name == \"$name\") | .id")
+            if [ -n "$old_id" ]; then
+              gh api --method DELETE "repos/$GH_REPO/releases/assets/$old_id"
+            fi
+            gh api --method POST \
+              "https://uploads.github.com/repos/$GH_REPO/releases/$RELEASE_ID/assets?name=$name" \
+              -H "Content-Type: application/octet-stream" --input "$file" \
+              --jq '"Uploaded " + .name'
+          done
 
       - name: Point the draft's tag at the built commit
         run: |
-          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" ]; then
-            gh release edit "$TAG" --target "$GITHUB_SHA"
+          if [ "$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq .draft)" = "true" ]; then
+            gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+              -f target_commitish="$GITHUB_SHA" --jq '"Tag will point at " + .target_commitish'
           fi
