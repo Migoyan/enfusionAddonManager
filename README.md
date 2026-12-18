@@ -1,89 +1,83 @@
 # ram — Enfusion Addon Manager
 
-Met à jour les addons du Workbench Enfusion pour Arma à partir du
-dossier où le jeu télécharge les mods du Workshop. Deux programmes, mêmes
-fonctions :
+Updates the Enfusion Workbench addons for Arma from the folder where the game
+downloads Workshop mods. Two programs, same features:
 
-- `ram-gui` : une fenêtre (tableau des addons, cases à cocher, progression) ;
-- `ram` : la ligne de commande.
+- `ram-gui`: a window (table of addons, checkboxes, progress);
+- `ram`: the command line.
 
-Les addons des deux dossiers sont associés par leur **GUID** (champ `id` de
-`ServerData.json`), et non par leur nom : deux mods peuvent porter le même nom
-(par exemple deux publications de « BUSHWAR Alouette III ») sans être le même.
+Addons in the two folders are matched by their **GUID** (the `id` field of
+`ServerData.json`), not by their name: two mods can have the same name (for
+example two releases of "BUSHWAR Alouette III") without being the same mod.
 
-## Compiler et installer
+Both programs display their interface and messages in French.
+
+## Build and install
 
 ```powershell
-cargo build --release          # target\release\ram-gui.exe et target\release\ram.exe
-cargo run --bin ram-gui        # lance la fenêtre (version de développement)
-cargo install --path .         # installe les deux dans %USERPROFILE%\.cargo\bin
-cargo test                     # lance les tests
+cargo build --release          # target\release\ram-gui.exe and target\release\ram.exe
+cargo run --bin ram-gui        # starts the window (development build)
+cargo install --path .         # installs both into %USERPROFILE%\.cargo\bin
+cargo test                     # runs the tests
 ```
 
-## Utilisation
+## Usage
 
-### Fenêtre (`ram-gui`)
+### Window (`ram-gui`)
 
-1. En haut, choisir le dossier source, le dossier cible et, si besoin, le
-   dossier de sauvegarde. Les réglages sont enregistrés automatiquement.
-2. Le tableau liste les addons qui diffèrent (« Afficher les addons à jour »
-   pour tout voir). Les mises à jour disponibles sont cochées d'office.
-3. « Mettre à jour » affiche un récapitulatif, puis lance les copies en
-   arrière-plan. Le journal, en bas, indique le résultat de chaque addon.
+1. At the top, choose the source folder, the target folder and, if needed, the
+   backup folder. The settings are saved automatically.
+2. The table lists the addons that differ (tick "Afficher les addons à jour",
+   show up-to-date addons, to see them all). Available updates are ticked by
+   default.
+3. "Mettre à jour" (Update) shows a summary, then runs the copies in the
+   background. The log at the bottom shows the result for each addon.
 
-La fenêtre refuse de se fermer pendant une mise à jour.
+The window refuses to close while an update is running.
 
-### Ligne de commande (`ram`)
+### Command line (`ram`)
 
 ```powershell
-# Une fois pour toutes (même fichier que la fenêtre :
+# Once and for all (same file as the window:
 # %APPDATA%\reforger-addon-manager\config.toml)
 ram config --source "G:\reforgerMods\addons" `
            --target "C:\Users\...\ArmaReforgerWorkbench\addons" `
            --backup "C:\Users\...\ReforgerAddonsBackup" --keep-backups 1
 
-ram                    # = ram status : ce qui a changé
-ram status --all       # tout, y compris les addons à jour et non installés
-ram update -n          # simulation : ce qui serait copié, et combien
-ram update             # met à jour tout ce qui a une version plus récente
-ram update ace rhs     # seulement les addons dont le nom contient « ace » ou « rhs »
-ram update --help      # toutes les options (--yes, --force, --no-backup…)
+ram                    # = ram status: what has changed
+ram status --all       # everything, including up-to-date and not-installed addons
+ram update -n          # dry run: what would be copied, and how much
+ram update             # updates every addon that has a newer version
+ram update ace rhs     # only the addons whose name contains "ace" or "rhs"
+ram update --help      # all the options (--yes, --force, --no-backup…)
 ```
 
-### Ce que fait une mise à jour
+### What an update does
 
-Pour chaque addon :
+For each addon:
 
-1. la nouvelle version est copiée à côté, dans `.<addon>.new` ;
-2. l'ancienne est renommée `.<addon>.old`. Si un fichier est ouvert (Workbench
-   lancé), le renommage échoue et **rien n'est modifié** ;
-3. `.<addon>.new` prend le nom définitif ;
-4. l'ancienne version part dans `<sauvegarde>\<addon>\<version>\`, ou est
-   supprimée si aucune sauvegarde n'est configurée. Seules les `keep_backups`
-   versions les plus récentes sont gardées (0 = toutes).
+1. the new version is copied alongside it, into `.<addon>.new`;
+2. the old version is renamed `.<addon>.old`. If a file is open (Workbench
+   running), the rename fails and **nothing is changed**;
+3. `.<addon>.new` is given the final name;
+4. the old version is moved to `<backup>\<addon>\<version>\`, or deleted if no
+   backup folder is configured. Only the `keep_backups` most recent versions
+   are kept (0 = all).
 
-Le dossier final ne contient que les fichiers de la nouvelle version.
+The final folder contains only the files of the new version.
 
-## Organisation du code
+## Code layout
 
-La logique est dans une bibliothèque, partagée par les deux programmes.
+The logic lives in a library shared by both programs.
 
-| Fichier                     | Rôle                                                        |
-|-----------------------------|-------------------------------------------------------------|
-| `src/lib.rs`                | déclare les modules de la bibliothèque                      |
-| `src/addon.rs`              | lecture de `ServerData.json`, comparaison de versions       |
-| `src/sync.rs`               | association par GUID, mise à jour, rotation des sauvegardes |
-| `src/fsutil.rs`             | copie récursive, déplacement entre disques, tailles         |
-| `src/config.rs`             | fichier de configuration TOML                               |
-| `src/bin/ram.rs`            | ligne de commande (`clap`)                                  |
-| `src/bin/ram-gui/main.rs`   | démarrage de la fenêtre (`eframe`)                          |
-| `src/bin/ram-gui/app.rs`    | contenu de la fenêtre (`egui`, `egui_extras`, `rfd`)        |
-| `src/bin/ram-gui/worker.rs` | mises à jour dans un thread, progression par canal          |
-
-## Pour aller plus loin (exercices)
-
-- Restaurer une version sauvegardée (bouton dans la fenêtre, `ram restore`).
-- Installer un addon présent seulement dans la source.
-- Refuser de lancer une mise à jour si le Workbench est ouvert (crate `sysinfo`).
-- Une progression octet par octet pendant les grosses copies.
-- Des couleurs dans le tableau de `ram status` (crate `owo-colors`).
+| File                         | Role                                           |
+|------------------------------|------------------------------------------------|
+| `src/lib.rs`                 | declares the library modules                   |
+| `src/addon.rs`               | reads `ServerData.json`, compares versions     |
+| `src/sync.rs`                | GUID matching, updating, backup rotation       |
+| `src/fsutil.rs`              | recursive copy, cross-drive moves, sizes       |
+| `src/config.rs`              | TOML configuration file                        |
+| `src/bin/ram.rs`             | command line (`clap`)                          |
+| `src/bin/ram-gui/main.rs`    | window startup (`eframe`)                      |
+| `src/bin/ram-gui/app.rs`     | window contents (`egui`, `egui_extras`, `rfd`) |
+| `src/bin/ram-gui/worker.rs`  | updates on a thread, progress over a channel   |
