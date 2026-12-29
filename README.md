@@ -1,7 +1,7 @@
 # eam — Enfusion Addon Manager
 
-Updates the Enfusion Workbench addons for Arma from the folder where the game
-downloads Workshop mods. Two programs, same features:
+Updates, adds and removes the Enfusion Workbench addons for Arma, from the
+folder where the game downloads Workshop mods. Two programs, same features:
 
 - `eam-gui`: a window (table of addons, checkboxes, progress);
 - `eam`: the command line.
@@ -25,12 +25,15 @@ cargo test                     # runs the tests
 
 1. At the top, choose the source folder, the target folder and, if needed, the
    backup folder. The settings are saved automatically.
-2. The table lists the addons that differ (tick "Show up-to-date addons" to see
-   them all). Available updates are ticked by default.
-3. "Update" shows a summary, then runs the copies in the background. The log at
-   the bottom shows the result for each addon.
+2. The table lists the addons that differ, then those that are only in the
+   source ("not installed"). Tick "Show up-to-date addons" to see them all.
+   Available updates are ticked by default; tick the addons to install.
+3. "Update" (or "Install") shows a summary, then runs the copies in the
+   background. The log at the bottom shows the result for each addon.
+4. "Remove…", at the end of a line, removes that addon from the target folder
+   after confirmation.
 
-The window refuses to close while an update is running.
+The window refuses to close while addons are being processed.
 
 ### Command line (`eam`)
 
@@ -47,7 +50,13 @@ eam update -n          # dry run: what would be copied, and how much
 eam update             # updates every addon that has a newer version
 eam update ace rhs     # only the addons whose name contains "ace" or "rhs"
 eam update --help      # all the options (--yes, --force, --no-backup…)
+
+eam add rhs            # installs the addons of the source whose name contains "rhs"
+eam remove rhs         # removes them from the target; the source is not changed
 ```
+
+`update`, `add` and `remove` accept a GUID, a folder name or a part of the name.
+They show what they are about to do and ask for confirmation; `-n` stops there.
 
 ### What an update does
 
@@ -63,6 +72,12 @@ For each addon:
 
 The final folder contains only the files of the new version.
 
+Adding an addon does steps 1 and 3 only. It never replaces an existing folder.
+
+Removing an addon does steps 2 and 4 only: with a backup folder configured, the
+addon can be restored from there. Folders without a `ServerData.json` (local
+projects, `saves`…) are never touched.
+
 ## Code layout
 
 The logic lives in a library shared by both programs.
@@ -71,10 +86,10 @@ The logic lives in a library shared by both programs.
 |------------------------------|------------------------------------------------|
 | `src/lib.rs`                 | declares the library modules                   |
 | `src/addon.rs`               | reads `ServerData.json`, compares versions     |
-| `src/sync.rs`                | GUID matching, updating, backup rotation       |
+| `src/sync.rs`                | GUID matching, update, add, remove, backups    |
 | `src/fsutil.rs`              | recursive copy, cross-drive moves, sizes       |
 | `src/config.rs`              | TOML configuration file                        |
 | `src/bin/eam.rs`             | command line (`clap`)                          |
 | `src/bin/eam-gui/main.rs`    | window startup (`eframe`)                      |
 | `src/bin/eam-gui/app.rs`     | window contents (`egui`, `egui_extras`, `rfd`) |
-| `src/bin/eam-gui/worker.rs`  | updates on a thread, progress over a channel   |
+| `src/bin/eam-gui/worker.rs`  | copies on a thread, progress over a channel    |

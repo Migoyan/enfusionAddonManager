@@ -1,6 +1,7 @@
 //! The main window: folder settings at the top, the table of addons in the
 //! middle, and the update controls with an activity log at the bottom.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -12,54 +13,128 @@ use enfusion_addon_manager::config::Config;
 use enfusion_addon_manager::fsutil::{dir_size, human_size};
 use enfusion_addon_manager::sync::{self, Pair, Status};
 
-use crate::worker::{self, Job, Outcome, WorkerMessage};
+use crate::worker::{self, Action, Job, Outcome, WorkerMessage};
 
 const GREEN: Color32 = Color32::from_rgb(70, 170, 70);
+const BLUE: Color32 = Color32::from_rgb(80, 150, 220);
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 30);
 const RED: Color32 = Color32::from_rgb(220, 70, 70);
 
+/// What a line of the addon table is about.
+enum Entry {
+    /// An addon of the target, with its source counterpart if any.
+    Installed(Pair),
+    /// An addon that only the source has.
+    NotInstalled(Addon),
+}
+
 /// A line of the addon table.
 struct Row {
-    target: Addon,
-    source: Option<Addon>,
-    status: Status,
+    entry: Entry,
     /// Size of the source version; 0 when there is none.
     size_bytes: u64,
-    /// Whether the addon is ticked for update.
+    /// Whether the addon is ticked for update or installation.
     selected: bool,
 }
 
 impl Row {
-    /// Builds a row from a pair, ticked if an update is available.
-    fn from_pair(pair: Pair) -> Row {
-        let size_bytes = match &pair.source {
-            Some(source) => dir_size(&source.path).unwrap_or(0),
-            None => 0,
+    /// Builds a row, ticked if an update is available.
+    fn new(entry: Entry) -> Row {
+        let mut row = Row {
+            entry,
+            size_bytes: 0,
+            selected: false,
         };
-        let selected = pair.status == Status::UpdateAvailable;
-        Row {
-            target: pair.target,
-            source: pair.source,
-            status: pair.status,
-            size_bytes,
-            selected,
+        if let Some(source) = row.source() {
+            row.size_bytes = dir_size(&source.path).unwrap_or(0);
+        }
+        row.selected = row.has_update();
+        row
+    }
+
+    /// Returns the installed version of the addon, if any.
+    fn target(&self) -> Option<&Addon> {
+        match &self.entry {
+            Entry::Installed(pair) => Some(&pair.target),
+            Entry::NotInstalled(_) => None,
         }
     }
 
-    /// Returns `true` if the row can be ticked: only addons present in the
-    /// source can be updated.
-    fn is_selectable(&self) -> bool {
-        self.source.is_some()
+    /// Returns the source version of the addon, if any.
+    fn source(&self) -> Option<&Addon> {
+        match &self.entry {
+            Entry::Installed(pair) => pair.source.as_ref(),
+            Entry::NotInstalled(source) => Some(source),
+        }
     }
 
-    /// Returns `true` if the row passes the table filters. `filter` must be in
-    /// lower case; an empty filter matches every row.
-    fn is_visible(&self, filter: &str, show_up_to_date: bool) -> bool {
-        let status_shown = show_up_to_date || self.status != Status::UpToDate;
-        let filter_matches = self.target.name.to_lowercase().contains(filter)
-            || self.target.guid.to_lowercase().contains(filter);
-        status_shown && filter_matches
+    /// Returns the addon that gives the row its name: the installed version
+    /// if there is one, else the source version.
+    fn addon(&self) -> &Addon {
+        match &self.entry {
+            Entry::Installed(pair) => &pair.target,
+            Entry::NotInstalled(source) => source,
+        }
     }
+
+    /// Returns `true` if the source holds a newer version of the addon.
+    fn has_update(&self) -> bool {
+        matches!(&self.entry, Entry::Installed(pair) if pair.status == Status::UpdateAvailable)
+    }
+
+    /// Returns `true` if the row can be ticked: only addons present in the
+    /// source can be updated or installed.
+    fn is_selectable(&self) -> bool {
+        self.source().is_some()
+    }
+
+    /// Returns the update or installation to run if the row is ticked, or
+    /// `None` if the addon is not in the source.
+    fn job(&self) -> Option<Job> {
+        let source = self.source()?.clone();
+        let action = match self.target() {
+            Some(target) => Action::Update {
+                target: target.clone(),
+                source,
+            },
+            None => Action::Install { source },
+        };
+        Some(Job {
+            action,
+            size_bytes: self.size_bytes,
+        })
+    }
+}
+
+/// Which rows of the addon table are shown.
+struct RowFilter {
+    /// Part of a name or GUID; an empty text matches every row.
+    text: String,
+    show_up_to_date: bool,
+    show_not_installed: bool,
+}
+
+impl RowFilter {
+    /// Returns `true` if `row` must be shown.
+    fn accepts(&self, row: &Row) -> bool {
+        let entry_shown = match &row.entry {
+            Entry::Installed(pair) => self.show_up_to_date || pair.status != Status::UpToDate,
+            Entry::NotInstalled(_) => self.show_not_installed,
+        };
+        let text = self.text.to_lowercase();
+        let addon = row.addon();
+        entry_shown
+            && (addon.name.to_lowercase().contains(&text)
+                || addon.guid.to_lowercase().contains(&text))
+    }
+}
+
+/// An addon whose removal awaits the user's confirmation.
+struct PendingRemoval {
+    target: Addon,
+    /// Whether the source also has the addon, so that it can be installed
+    /// again.
+    in_source: bool,
 }
 
 /// A line of the activity log.
@@ -84,16 +159,20 @@ impl LogLine {
     }
 }
 
-/// Progress of the update running in the background.
-struct RunningUpdate {
+/// Progress of the jobs running in the background.
+struct RunningJobs {
     receiver: Receiver<WorkerMessage>,
     job_count: usize,
     finished_count: usize,
     failure_count: usize,
+    /// Number of bytes to copy; 0 for a removal.
     total_bytes: u64,
     finished_bytes: u64,
-    /// Name of the addon being updated.
+    /// Name of the addon being processed.
     current_name: Option<String>,
+    /// Whether the other rows must stay ticked as they are once the jobs are
+    /// over, instead of being ticked again by default.
+    keep_ticks: bool,
 }
 
 /// State of the window.
@@ -108,11 +187,12 @@ pub struct App {
     /// Reason why the folders could not be compared, shown instead of the
     /// table.
     load_error: Option<String>,
-    filter: String,
-    show_up_to_date: bool,
-    /// Whether the confirmation dialog is open.
+    filter: RowFilter,
+    /// Whether the dialog that confirms the update is open.
     confirming: bool,
-    running: Option<RunningUpdate>,
+    /// When set, the dialog that confirms this removal is open.
+    pending_removal: Option<PendingRemoval>,
+    running: Option<RunningJobs>,
     log: Vec<LogLine>,
 }
 
@@ -137,9 +217,13 @@ impl App {
             rows: Vec::new(),
             summary: String::new(),
             load_error: None,
-            filter: String::new(),
-            show_up_to_date: false,
+            filter: RowFilter {
+                text: String::new(),
+                show_up_to_date: false,
+                show_not_installed: true,
+            },
             confirming: false,
+            pending_removal: None,
             running: None,
             log,
         };
@@ -161,9 +245,32 @@ impl App {
         match sync::compare_dirs(source_dir, target_dir) {
             Ok(comparison) => {
                 self.summary = comparison.summary();
-                self.rows = comparison.pairs.into_iter().map(Row::from_pair).collect();
+                let installed = comparison.pairs.into_iter().map(Entry::Installed);
+                let not_installed = comparison
+                    .only_in_source
+                    .into_iter()
+                    .map(Entry::NotInstalled);
+                self.rows = installed.chain(not_installed).map(Row::new).collect();
             }
             Err(err) => self.load_error = Some(format!("{err:#}")),
+        }
+    }
+
+    /// Same as [`App::refresh`], but the rows that are still there stay ticked
+    /// or unticked as they were.
+    fn refresh_keeping_ticks(&mut self) {
+        // Folders identify rows better than GUIDs here: an addon that was just
+        // removed comes back as a source folder, hence unticked.
+        let ticks: HashMap<PathBuf, bool> = self
+            .rows
+            .iter()
+            .map(|row| (row.addon().path.clone(), row.selected))
+            .collect();
+        self.refresh();
+        for row in &mut self.rows {
+            if let Some(&selected) = ticks.get(&row.addon().path) {
+                row.selected = selected;
+            }
         }
     }
 
@@ -189,40 +296,50 @@ impl App {
         self.save_config();
     }
 
-    /// Starts updating the ticked addons on a background thread.
+    /// Starts updating or installing the ticked addons.
     fn start_update(&mut self, context: &egui::Context) {
-        let Some(target_root) = self.config.target.clone() else {
-            return;
-        };
         // The worker thread needs its own copy of the addons, since the table
         // keeps being displayed (and rebuilt) while it runs.
         let jobs: Vec<Job> = self
             .rows
             .iter()
             .filter(|row| row.selected)
-            .filter_map(|row| {
-                let source = row.source.clone()?;
-                Some(Job {
-                    target: row.target.clone(),
-                    source,
-                    size_bytes: row.size_bytes,
-                })
-            })
+            .filter_map(Row::job)
             .collect();
-        let job_count = jobs.len();
         let total_bytes = jobs.iter().map(|job| job.size_bytes).sum();
-
         self.log.push(LogLine::info(format!(
-            "Updating {job_count} addon(s), {} to copy…",
+            "Processing {} addon(s), {} to copy…",
+            jobs.len(),
             human_size(total_bytes)
         )));
+        self.start_jobs(jobs, false, context);
+    }
+
+    /// Starts removing `target`.
+    fn start_removal(&mut self, target: Addon, context: &egui::Context) {
+        self.log
+            .push(LogLine::info(format!("Removing {}…", target.name)));
+        let job = Job {
+            action: Action::Remove { target },
+            size_bytes: 0,
+        };
+        self.start_jobs(vec![job], true, context);
+    }
+
+    /// Runs `jobs` on a background thread. See [`RunningJobs::keep_ticks`].
+    fn start_jobs(&mut self, jobs: Vec<Job>, keep_ticks: bool, context: &egui::Context) {
+        let Some(target_root) = self.config.target.clone() else {
+            return;
+        };
+        let job_count = jobs.len();
+        let total_bytes = jobs.iter().map(|job| job.size_bytes).sum();
         let receiver = worker::spawn(
             jobs,
             target_root,
             self.config.backup_settings(),
             context.clone(),
         );
-        self.running = Some(RunningUpdate {
+        self.running = Some(RunningJobs {
             receiver,
             job_count,
             finished_count: 0,
@@ -230,6 +347,7 @@ impl App {
             total_bytes,
             finished_bytes: 0,
             current_name: None,
+            keep_ticks,
         });
     }
 
@@ -243,6 +361,7 @@ impl App {
                 Ok(WorkerMessage::Started { name }) => running.current_name = Some(name),
                 Ok(WorkerMessage::Finished {
                     name,
+                    done_label,
                     size_bytes,
                     duration,
                     outcome,
@@ -251,10 +370,12 @@ impl App {
                     running.finished_bytes += size_bytes;
                     let seconds = format!("{:.1}", duration.as_secs_f64());
                     let line = match outcome {
-                        Outcome::Updated => LogLine::info(format!("✔ {name} ({seconds} s)")),
-                        Outcome::UpdatedWithWarning(warning) => {
-                            LogLine::error(format!("✔ {name} ({seconds} s), warning: {warning}"))
+                        Outcome::Done => {
+                            LogLine::info(format!("✔ {name}: {done_label} ({seconds} s)"))
                         }
+                        Outcome::DoneWithWarning(warning) => LogLine::error(format!(
+                            "✔ {name}: {done_label} ({seconds} s), warning: {warning}"
+                        )),
                         Outcome::Failed(error) => {
                             running.failure_count += 1;
                             LogLine::error(format!("✖ {name}: {error}"))
@@ -269,15 +390,20 @@ impl App {
         }
 
         let summary = match running.failure_count {
-            0 => LogLine::info(format!("Done: {} addon(s) updated.", running.job_count)),
+            0 => LogLine::info(format!("Done: {} addon(s) processed.", running.job_count)),
             failure_count => LogLine::error(format!(
                 "Done: {failure_count} of {} addon(s) failed.",
                 running.job_count
             )),
         };
+        let keep_ticks = running.keep_ticks;
         self.log.push(summary);
         self.running = None;
-        self.refresh();
+        if keep_ticks {
+            self.refresh_keeping_ticks();
+        } else {
+            self.refresh();
+        }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -313,7 +439,7 @@ impl App {
                     let mut backup_enabled = self.config.backup.is_some();
                     if ui
                         .checkbox(&mut backup_enabled, "Backup")
-                        .on_hover_text("Keep the old version of each updated addon")
+                        .on_hover_text("Keep the old version of each updated or removed addon")
                         .changed()
                     {
                         self.set_backup_enabled(backup_enabled);
@@ -356,11 +482,15 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Filter");
             ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
+                egui::TextEdit::singleline(&mut self.filter.text)
                     .hint_text("name or GUID")
                     .desired_width(220.0),
             );
-            ui.checkbox(&mut self.show_up_to_date, "Show up-to-date addons");
+            ui.checkbox(&mut self.filter.show_up_to_date, "Show up-to-date addons");
+            ui.checkbox(
+                &mut self.filter.show_not_installed,
+                "Show addons not installed",
+            );
             let refresh_button = egui::Button::new("Refresh");
             if ui
                 .add_enabled(self.running.is_none(), refresh_button)
@@ -381,31 +511,24 @@ impl App {
     }
 
     fn addon_table(&mut self, ui: &mut egui::Ui) {
-        let filter = self.filter.to_lowercase();
-        let show_up_to_date = self.show_up_to_date;
+        let filter = &self.filter;
         let editable = self.running.is_none();
 
-        if !self
-            .rows
-            .iter()
-            .any(|row| row.is_visible(&filter, show_up_to_date))
-        {
+        if !self.rows.iter().any(|row| filter.accepts(row)) {
             let message = if self.rows.is_empty() {
-                "No addons in the target folder."
-            } else if !filter.is_empty() {
+                "No addons in the source and target folders."
+            } else if !filter.text.is_empty() {
                 "No addon matches the filter."
             } else {
-                "All addons are up to date."
+                "All installed addons are up to date."
             };
             ui.add_space(12.0);
             ui.label(message);
             return;
         }
 
-        let visible_rows = self
-            .rows
-            .iter_mut()
-            .filter(|row| row.is_visible(&filter, show_up_to_date));
+        let visible_rows = self.rows.iter_mut().filter(|row| filter.accepts(row));
+        let mut removal_request = None;
 
         TableBuilder::new(ui)
             .striped(true)
@@ -416,8 +539,9 @@ impl App {
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(80.0))
             .column(Column::auto().at_least(70.0))
+            .column(Column::auto().at_least(60.0))
             .header(22.0, |mut header| {
-                for title in ["", "Addon", "Status", "Target", "Source", "Size"] {
+                for title in ["", "Addon", "Status", "Target", "Source", "Size", ""] {
                     header.col(|ui| {
                         ui.strong(title);
                     });
@@ -433,38 +557,52 @@ impl App {
                             ui.add_enabled(enabled, checkbox);
                         });
                         table_row.col(|ui| {
-                            ui.label(row.target.name.as_str()).on_hover_text(format!(
-                                "{}\nGUID {}",
-                                row.target.dir_name, row.target.guid
-                            ));
+                            let addon = row.addon();
+                            ui.label(addon.name.as_str())
+                                .on_hover_text(format!("{}\nGUID {}", addon.dir_name, addon.guid));
                         });
                         table_row.col(|ui| {
-                            ui.label(status_text(row.status));
+                            ui.label(status_text(&row.entry));
                         });
                         table_row.col(|ui| {
-                            ui.label(version_text(&row.target));
+                            ui.label(row.target().map_or("-", version_text));
                         });
                         table_row.col(|ui| {
-                            ui.label(row.source.as_ref().map_or("-", version_text));
+                            ui.label(row.source().map_or("-", version_text));
                         });
                         table_row.col(|ui| {
                             if row.is_selectable() {
                                 ui.label(human_size(row.size_bytes));
                             }
                         });
+                        table_row.col(|ui| {
+                            let Some(target) = row.target() else {
+                                return;
+                            };
+                            let remove_button = egui::Button::new("Remove…").small();
+                            if ui
+                                .add_enabled(editable, remove_button)
+                                .on_hover_text("Remove this addon from the target folder")
+                                .clicked()
+                            {
+                                removal_request = Some(PendingRemoval {
+                                    target: target.clone(),
+                                    in_source: row.source().is_some(),
+                                });
+                            }
+                        });
                     });
                 }
             });
+
+        if removal_request.is_some() {
+            self.pending_removal = removal_request;
+        }
     }
 
     fn actions_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         if let Some(running) = &self.running {
-            let progress = if running.total_bytes == 0 {
-                0.0
-            } else {
-                running.finished_bytes as f32 / running.total_bytes as f32
-            };
             ui.horizontal(|ui| {
                 ui.spinner();
                 let position = (running.finished_count + 1).min(running.job_count);
@@ -474,19 +612,23 @@ impl App {
                     running.job_count
                 ));
             });
-            ui.add(egui::ProgressBar::new(progress).show_percentage());
+            if running.total_bytes > 0 {
+                let progress = running.finished_bytes as f32 / running.total_bytes as f32;
+                ui.add(egui::ProgressBar::new(progress).show_percentage());
+            }
         } else {
             let selected_rows = self
                 .rows
                 .iter()
                 .filter(|row| row.selected && row.is_selectable());
             let selected_count = selected_rows.clone().count();
-            let selected_bytes: u64 = selected_rows.map(|row| row.size_bytes).sum();
+            let selected_bytes: u64 = selected_rows.clone().map(|row| row.size_bytes).sum();
+            let action_label = action_label(selected_rows);
 
             ui.horizontal(|ui| {
                 if ui.button("Select updates").clicked() {
                     for row in &mut self.rows {
-                        row.selected = row.status == Status::UpdateAvailable;
+                        row.selected = row.has_update();
                     }
                 }
                 if ui.button("Deselect all").clicked() {
@@ -496,7 +638,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let update_button = egui::Button::new(
-                        RichText::new(format!("Update ({selected_count})")).strong(),
+                        RichText::new(format!("{action_label} ({selected_count})")).strong(),
                     );
                     if ui.add_enabled(selected_count > 0, update_button).clicked() {
                         self.confirming = true;
@@ -532,37 +674,42 @@ impl App {
             .filter(|row| row.selected && row.is_selectable())
             .collect();
         let total_bytes: u64 = selected.iter().map(|row| row.size_bytes).sum();
+        let action_label = action_label(selected.iter().copied());
+        let replaces_versions = selected.iter().any(|row| row.target().is_some());
 
         let mut start_requested = false;
         let mut cancel_requested = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm_update")).show(context, |ui| {
-            ui.heading(format!("Update {} addon(s)?", selected.len()));
+            ui.heading(format!("{action_label} {} addon(s)?", selected.len()));
             ui.label(format!("{} to copy.", human_size(total_bytes)));
-            if let Some(dir) = &self.config.backup {
-                ui.label(format!(
-                    "Old versions will be backed up to {}.",
-                    dir.display()
-                ));
-            } else {
-                ui.label(RichText::new("No backup: old versions will be deleted.").color(ORANGE));
+            if replaces_versions {
+                if let Some(dir) = &self.config.backup {
+                    ui.label(format!(
+                        "Old versions will be backed up to {}.",
+                        dir.display()
+                    ));
+                } else {
+                    ui.label(
+                        RichText::new("No backup: old versions will be deleted.").color(ORANGE),
+                    );
+                }
             }
             ui.separator();
             egui::ScrollArea::vertical()
                 .max_height(260.0)
                 .show(ui, |ui| {
                     for row in &selected {
-                        let source_version = row.source.as_ref().map_or("-", version_text);
                         ui.label(format!(
                             "{}   {} → {}",
-                            row.target.name,
-                            version_text(&row.target),
-                            source_version
+                            row.addon().name,
+                            row.target().map_or("not installed", version_text),
+                            row.source().map_or("-", version_text)
                         ));
                     }
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Update").strong()).clicked() {
+                if ui.button(RichText::new(action_label).strong()).clicked() {
                     start_requested = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -579,6 +726,52 @@ impl App {
             self.start_update(context);
         }
     }
+
+    fn removal_ui(&mut self, context: &egui::Context) {
+        let Some(removal) = &self.pending_removal else {
+            return;
+        };
+        let target = &removal.target;
+
+        let mut remove_requested = false;
+        let mut cancel_requested = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_removal")).show(context, |ui| {
+            ui.heading(format!("Remove {}?", target.name));
+            ui.label(format!(
+                "Version {}, folder {}",
+                version_text(target),
+                target.dir_name
+            ));
+            if let Some(dir) = &self.config.backup {
+                ui.label(format!("It will be backed up to {}.", dir.display()));
+            } else {
+                ui.label(RichText::new("No backup: it will be deleted.").color(ORANGE));
+            }
+            if !removal.in_source {
+                ui.label(
+                    RichText::new("It is not in the source folder: it cannot be reinstalled here.")
+                        .color(ORANGE),
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Remove").strong()).clicked() {
+                    remove_requested = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel_requested = true;
+                }
+            });
+        });
+
+        if remove_requested {
+            let target = target.clone();
+            self.pending_removal = None;
+            self.start_removal(target, context);
+        } else if cancel_requested || modal.should_close() {
+            self.pending_removal = None;
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -589,7 +782,7 @@ impl eframe::App for App {
         if self.running.is_some() && context.input(|input| input.viewport().close_requested()) {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.log.push(LogLine::error(
-                "An update is running: wait for it to finish before closing.".to_string(),
+                "Addons are being processed: wait for the end before closing.".to_string(),
             ));
         }
     }
@@ -601,6 +794,7 @@ impl eframe::App for App {
         if self.confirming {
             self.confirmation_ui(ui.ctx());
         }
+        self.removal_ui(ui.ctx());
     }
 }
 
@@ -621,17 +815,139 @@ fn path_text(dir: Option<&Path>) -> RichText {
     }
 }
 
-/// Returns the colored label of a status.
-fn status_text(status: Status) -> RichText {
-    let color = match status {
+/// Returns the colored label of the status of an addon.
+fn status_text(entry: &Entry) -> RichText {
+    let Entry::Installed(pair) = entry else {
+        return RichText::new("not installed").color(BLUE);
+    };
+    let color = match pair.status {
         Status::UpdateAvailable => GREEN,
         Status::SourceOlder | Status::Unknown => ORANGE,
         Status::MissingInSource | Status::UpToDate => Color32::GRAY,
     };
-    RichText::new(status.label()).color(color)
+    RichText::new(pair.status.label()).color(color)
+}
+
+/// Returns the verb that describes what will happen to the ticked rows.
+fn action_label<'a>(selected_rows: impl Iterator<Item = &'a Row>) -> &'static str {
+    let mut has_update = false;
+    let mut has_install = false;
+    for row in selected_rows {
+        match row.entry {
+            Entry::Installed(_) => has_update = true,
+            Entry::NotInstalled(_) => has_install = true,
+        }
+    }
+    match (has_update, has_install) {
+        (true, true) => "Update and install",
+        (false, true) => "Install",
+        (_, false) => "Update",
+    }
 }
 
 /// Returns the version of `addon`, or `?` if it is unknown.
 fn version_text(addon: &Addon) -> &str {
     addon.version.as_deref().unwrap_or("?")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Creates a fake addon `<root>/<name>_<guid>` at `version`.
+    fn create_addon(root: &Path, name: &str, guid: &str, version: &str) {
+        let addon_dir = root.join(format!("{name}_{guid}"));
+        fs::create_dir_all(&addon_dir).unwrap();
+        let json =
+            format!(r#"{{"id":"{guid}","name":"{name}","revision":{{"version":"{version}"}}}}"#);
+        fs::write(addon_dir.join("ServerData.json"), json).unwrap();
+    }
+
+    /// Returns a window state that compares `root/source` with `root/target`.
+    fn create_app(root: &Path) -> App {
+        let mut app = App {
+            config: Config {
+                source: Some(root.join("source")),
+                target: Some(root.join("target")),
+                ..Config::default()
+            },
+            config_path: root.join("config.toml"),
+            last_backup_dir: None,
+            rows: Vec::new(),
+            summary: String::new(),
+            load_error: None,
+            filter: RowFilter {
+                text: String::new(),
+                show_up_to_date: false,
+                show_not_installed: true,
+            },
+            confirming: false,
+            pending_removal: None,
+            running: None,
+            log: Vec::new(),
+        };
+        app.refresh();
+        app
+    }
+
+    /// Handles the messages of the worker thread until it ends.
+    fn wait_for_worker(app: &mut App) {
+        while app.running.is_some() {
+            app.poll_worker();
+            std::thread::yield_now();
+        }
+    }
+
+    /// Returns the name of each row, whether the addon is installed and
+    /// whether the row is ticked.
+    fn row_states(app: &App) -> Vec<(&str, bool, bool)> {
+        app.rows
+            .iter()
+            .map(|row| {
+                (
+                    row.addon().name.as_str(),
+                    row.target().is_some(),
+                    row.selected,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn removal_keeps_the_ticks_of_the_other_rows() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        for (name, guid) in [("A", "01"), ("B", "02")] {
+            create_addon(&source_root, name, guid, "1.1");
+            create_addon(&target_root, name, guid, "1.0");
+        }
+        create_addon(&source_root, "C", "03", "1.0");
+        let mut app = create_app(temp_dir.path());
+        // Only the available updates are ticked by default.
+        assert_eq!(
+            row_states(&app),
+            [("A", true, true), ("B", true, true), ("C", false, false)]
+        );
+
+        // Untick B, tick C, then remove A.
+        app.rows[1].selected = false;
+        app.rows[2].selected = true;
+        let removed = app.rows[0].target().unwrap().clone();
+        app.start_removal(removed, &egui::Context::default());
+        wait_for_worker(&mut app);
+
+        // A is not ticked, or the next update would install it again.
+        assert_eq!(
+            row_states(&app),
+            [("B", true, false), ("A", false, false), ("C", false, true)]
+        );
+
+        app.start_update(&egui::Context::default());
+        wait_for_worker(&mut app);
+
+        assert!(target_root.join("C_03").exists());
+        assert!(!target_root.join("A_01").exists());
+    }
 }

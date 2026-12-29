@@ -1,5 +1,5 @@
-//! Matching of the target addons with the source addons, and update of a
-//! single addon.
+//! Matching of the target addons with the source addons, and update,
+//! installation or removal of a single addon.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -315,33 +315,14 @@ pub fn update_addon(
     backup: Option<&Backup>,
 ) -> Result<Option<String>> {
     let final_dir = target_root.join(&source.dir_name);
-    let staging_dir = target_root.join(format!(".{}.new", source.dir_name));
-    let old_version_dir = target_root.join(format!(".{}.old", target.dir_name));
-
     if final_dir != target.path && final_dir.exists() {
         // The addon folder was renamed upstream and its new name is taken.
         bail!("{} already exists", final_dir.display());
     }
-    if old_version_dir.exists() {
-        // Left by a previous run whose backup failed: it may hold the only
-        // copy of an old version, so it is never deleted automatically.
-        bail!(
-            "the folder {} is still there: check its content, then delete it",
-            old_version_dir.display()
-        );
-    }
-    if staging_dir.exists() {
-        // Left by an interrupted copy, so it holds nothing worth keeping.
-        fs::remove_dir_all(&staging_dir)
-            .with_context(|| format!("deleting {}", staging_dir.display()))?;
-    }
+    let old_version_dir = free_old_version_dir(target, target_root)?;
 
     // Step 1: copy the new version next to the old one.
-    if let Err(err) = fsutil::copy_dir(&source.path, &staging_dir) {
-        // Best-effort cleanup: the copy error is the one worth reporting.
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err).context("copying the new version");
-    }
+    let staging_dir = copy_to_staging(source, target_root)?;
 
     // Step 2: move the old version aside.
     if let Err(err) = fs::rename(&target.path, &old_version_dir) {
@@ -358,23 +339,124 @@ pub fn update_addon(
     }
 
     // Step 4: back up or delete the old version.
-    let warning = match backup {
-        Some(backup) => match backup.store(&old_version_dir, target) {
+    Ok(discard_old_version(&old_version_dir, target, backup))
+}
+
+/// Installs in `target_root` a copy of `source`, an addon that the target does
+/// not have yet.
+///
+/// Like [`update_addon`], it copies to a temporary `.<name>.new` folder first,
+/// so an interrupted copy never looks like an installed addon.
+///
+/// # Errors
+///
+/// Returns an error if a folder with the same name already exists, or if the
+/// copy fails. The target is then left as it was.
+pub fn install_addon(source: &Addon, target_root: &Path) -> Result<()> {
+    let final_dir = target_root.join(&source.dir_name);
+    if final_dir.exists() {
+        // An addon with this GUID would have been paired with `source`, so
+        // this folder is something else and must not be replaced.
+        bail!("{} already exists", final_dir.display());
+    }
+
+    let staging_dir = copy_to_staging(source, target_root)?;
+    if let Err(err) = fs::rename(&staging_dir, &final_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err).context("putting the addon in place");
+    }
+    Ok(())
+}
+
+/// Removes the addon `target` from `target_root`.
+///
+/// The addon is first renamed to `.<name>.old`: if a file is open, the rename
+/// fails and nothing is deleted. It is then moved to the backup folder, or
+/// deleted if `backup` is `None`.
+///
+/// Returns a warning if that last step failed: the addon is no longer
+/// installed, but its files were left in `.<name>.old`.
+///
+/// # Errors
+///
+/// Returns an error if the addon cannot be renamed. The target is then left as
+/// it was.
+pub fn remove_addon(
+    target: &Addon,
+    target_root: &Path,
+    backup: Option<&Backup>,
+) -> Result<Option<String>> {
+    let old_version_dir = free_old_version_dir(target, target_root)?;
+    fs::rename(&target.path, &old_version_dir)
+        .context("cannot move the addon (is a file open in the Workbench?)")?;
+    Ok(discard_old_version(&old_version_dir, target, backup))
+}
+
+/// Returns the path `.<name>.old`, where the installed version of `target` is
+/// set aside before being backed up or deleted.
+///
+/// # Errors
+///
+/// Returns an error if that folder already exists.
+fn free_old_version_dir(target: &Addon, target_root: &Path) -> Result<PathBuf> {
+    let old_version_dir = target_root.join(format!(".{}.old", target.dir_name));
+    if old_version_dir.exists() {
+        // Left by a previous run whose backup failed: it may hold the only
+        // copy of an old version, so it is never deleted automatically.
+        bail!(
+            "the folder {} is still there: check its content, then delete it",
+            old_version_dir.display()
+        );
+    }
+    Ok(old_version_dir)
+}
+
+/// Copies `source` to the temporary folder `.<name>.new` of `target_root` and
+/// returns its path.
+///
+/// # Errors
+///
+/// Returns an error if the copy fails. The temporary folder is then deleted.
+fn copy_to_staging(source: &Addon, target_root: &Path) -> Result<PathBuf> {
+    let staging_dir = target_root.join(format!(".{}.new", source.dir_name));
+    if staging_dir.exists() {
+        // Left by an interrupted copy, so it holds nothing worth keeping.
+        fs::remove_dir_all(&staging_dir)
+            .with_context(|| format!("deleting {}", staging_dir.display()))?;
+    }
+    if let Err(err) = fsutil::copy_dir(&source.path, &staging_dir) {
+        // Best-effort cleanup: the copy error is the one worth reporting.
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err).context("copying the new version");
+    }
+    Ok(staging_dir)
+}
+
+/// Moves `old_version_dir`, which holds the files of `addon`, to the backup
+/// folder, or deletes it if `backup` is `None`.
+///
+/// Returns a warning if this failed and files were left in place.
+fn discard_old_version(
+    old_version_dir: &Path,
+    addon: &Addon,
+    backup: Option<&Backup>,
+) -> Option<String> {
+    match backup {
+        Some(backup) => match backup.store(old_version_dir, addon) {
             Ok(_) => None,
             Err(err) => Some(format!(
                 "backup failed ({err:#}); the old version was left in {}",
                 old_version_dir.display()
             )),
         },
-        None => match fs::remove_dir_all(&old_version_dir) {
+        None => match fs::remove_dir_all(old_version_dir) {
             Ok(()) => None,
             Err(err) => Some(format!(
                 "cannot delete {}: {err}",
                 old_version_dir.display()
             )),
         },
-    };
-    Ok(warning)
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +585,86 @@ mod tests {
 
         assert!(target_root.join("Foo_AA").join("new.txt").exists());
         assert_eq!(entry_names(&target_root), ["Foo_AA"]);
+    }
+
+    #[test]
+    fn install_copies_addon_missing_from_target() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        fs::create_dir_all(&target_root).unwrap();
+        create_addon(&source_root, "Foo_AA", "AA", "1.0", "content");
+
+        let comparison = compare_dirs(&source_root, &target_root).unwrap();
+        install_addon(&comparison.only_in_source[0], &target_root).unwrap();
+
+        assert_eq!(entry_names(&target_root), ["Foo_AA"]);
+        assert!(target_root.join("Foo_AA").join("content.txt").exists());
+        let comparison = compare_dirs(&source_root, &target_root).unwrap();
+        assert_eq!(comparison.pairs[0].status, Status::UpToDate);
+        assert!(comparison.only_in_source.is_empty());
+    }
+
+    #[test]
+    fn install_never_replaces_an_existing_folder() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        create_addon(&source_root, "Foo_AA", "AA", "1.0", "content");
+        // A folder with the same name, but without ServerData.json.
+        fs::create_dir_all(target_root.join("Foo_AA")).unwrap();
+        fs::write(target_root.join("Foo_AA").join("mine.txt"), "mine").unwrap();
+
+        let comparison = compare_dirs(&source_root, &target_root).unwrap();
+        let result = install_addon(&comparison.only_in_source[0], &target_root);
+
+        assert!(result.is_err());
+        assert_eq!(entry_names(&target_root), ["Foo_AA"]);
+        assert_eq!(entry_names(&target_root.join("Foo_AA")), ["mine.txt"]);
+    }
+
+    #[test]
+    fn remove_moves_addon_to_backup() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        let backup = Backup {
+            root: temp_dir.path().join("backup"),
+            keep: 1,
+        };
+        create_addon(&source_root, "Foo_AA", "AA", "1.0", "content");
+        create_addon(&target_root, "Foo_AA", "AA", "1.0", "content");
+        create_addon(&target_root, "Bar_BB", "BB", "2.0", "content");
+
+        let comparison = compare_dirs(&source_root, &target_root).unwrap();
+        let removed = comparison
+            .pairs
+            .iter()
+            .find(|pair| pair.target.guid == "AA")
+            .unwrap();
+        let warning = remove_addon(&removed.target, &target_root, Some(&backup)).unwrap();
+
+        assert_eq!(warning, None);
+        assert_eq!(entry_names(&target_root), ["Bar_BB"]);
+        let saved_dir = backup.root.join("Foo_AA").join("1.0");
+        assert!(saved_dir.join("content.txt").exists());
+        // The source is never touched, so the addon can be installed again.
+        assert_eq!(entry_names(&source_root), ["Foo_AA"]);
+    }
+
+    #[test]
+    fn remove_without_backup_deletes_addon() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        fs::create_dir_all(&source_root).unwrap();
+        create_addon(&target_root, "Foo_AA", "AA", "1.0", "content");
+
+        let comparison = compare_dirs(&source_root, &target_root).unwrap();
+        let warning = remove_addon(&comparison.pairs[0].target, &target_root, None).unwrap();
+
+        assert_eq!(warning, None);
+        assert!(entry_names(&target_root).is_empty());
     }
 
     #[test]

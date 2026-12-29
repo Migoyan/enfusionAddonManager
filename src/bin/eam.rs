@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
 
 use enfusion_addon_manager::addon::Addon;
@@ -26,8 +27,8 @@ use enfusion_addon_manager::sync::{self, Backup, Comparison, Pair, Status};
 #[command(
     name = "eam",
     version,
-    about = "Updates the Arma Enfusion Workbench addons from the game's mod folder \
-             (matched by GUID, read from ServerData.json)."
+    about = "Updates, adds and removes the Arma Enfusion Workbench addons, from the game's \
+             mod folder (matched by GUID, read from ServerData.json)."
 )]
 struct Cli {
     #[arg(
@@ -50,6 +51,10 @@ enum Command {
     Status(StatusArgs),
     #[command(about = "Update the target addons from the source")]
     Update(UpdateArgs),
+    #[command(about = "Add to the target some addons that only the source has")]
+    Add(AddArgs),
+    #[command(about = "Remove addons from the target (the source is not changed)")]
+    Remove(RemoveArgs),
 }
 
 // Options of `eam config`.
@@ -120,6 +125,51 @@ struct UpdateArgs {
     no_backup: bool,
 }
 
+// Options of `eam add`.
+//
+// Here and in `eam remove`, empty filters are rejected: they would designate
+// every addon, for example when a script passes a variable that is not set.
+#[derive(Args)]
+struct AddArgs {
+    #[arg(
+        value_name = "ADDON",
+        required = true,
+        value_parser = NonEmptyStringValueParser::new(),
+        help = "Addons to add: GUID, folder name or part of the name"
+    )]
+    filters: Vec<String>,
+    #[arg(
+        long,
+        short = 'n',
+        help = "Show what would be done, without changing anything"
+    )]
+    dry_run: bool,
+    #[arg(long, short, help = "Don't ask for confirmation")]
+    yes: bool,
+}
+
+// Options of `eam remove`.
+#[derive(Args)]
+struct RemoveArgs {
+    #[arg(
+        value_name = "ADDON",
+        required = true,
+        value_parser = NonEmptyStringValueParser::new(),
+        help = "Addons to remove: GUID, folder name or part of the name"
+    )]
+    filters: Vec<String>,
+    #[arg(
+        long,
+        short = 'n',
+        help = "Show what would be done, without changing anything"
+    )]
+    dry_run: bool,
+    #[arg(long, short, help = "Don't ask for confirmation")]
+    yes: bool,
+    #[arg(long, help = "Delete the addons without backing them up")]
+    no_backup: bool,
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -147,6 +197,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Config(args) => cmd_config(config, &config_path, args),
         Command::Status(args) => cmd_status(&config, &args),
         Command::Update(args) => cmd_update(&config, &args),
+        Command::Add(args) => cmd_add(&config, &args),
+        Command::Remove(args) => cmd_remove(&config, &args),
     }
 }
 
@@ -268,6 +320,7 @@ fn cmd_status(config: &Config, args: &StatusArgs) -> Result<()> {
                     addon.dir_name
                 );
             }
+            println!("Run `eam add <ADDON>` to install one of them.");
         }
         if !comparison.ignored_in_target.is_empty() {
             println!("\nIgnored folders in the target:");
@@ -349,16 +402,129 @@ fn cmd_update(config: &Config, args: &UpdateArgs) -> Result<()> {
     };
     print_plan(&selected, backup.as_ref())?;
 
-    if args.dry_run {
-        println!("\nDry run: nothing was changed.");
+    if !should_apply(args.dry_run, args.yes)? {
         return Ok(());
     }
-    if !args.yes && !confirm("\nContinue?")? {
-        println!("Cancelled.");
+    apply_to_each(
+        &selected,
+        |(target, _)| &target.name,
+        |(target, source)| sync::update_addon(target, source, target_root, backup.as_ref()),
+    )
+}
+
+/// `eam add`: installs the designated addons that only the source has.
+fn cmd_add(config: &Config, args: &AddArgs) -> Result<()> {
+    let target_root = config.target()?;
+    let comparison = compare_folders(config)?;
+    println!();
+
+    for filter in &args.filters {
+        if any_match(&comparison.only_in_source, filter) {
+            continue;
+        }
+        let installed = comparison.pairs.iter().map(|pair| &pair.target);
+        if any_match(installed, filter) {
+            println!("\"{filter}\" is already installed.");
+        } else {
+            println!("No addon in the source matches \"{filter}\".");
+        }
+    }
+    let selected: Vec<&Addon> = comparison
+        .only_in_source
+        .iter()
+        .filter(|addon| matches_any_filter(addon, &args.filters))
+        .collect();
+    if selected.is_empty() {
+        println!("Nothing to add.");
         return Ok(());
+    }
+
+    println!("{} addon(s) to add:", selected.len());
+    let total_bytes = print_addon_sizes(&selected)?;
+    println!("Total to copy: {}", fsutil::human_size(total_bytes));
+
+    if !should_apply(args.dry_run, args.yes)? {
+        return Ok(());
+    }
+    apply_to_each(
+        &selected,
+        |addon| &addon.name,
+        |addon| sync::install_addon(addon, target_root).map(|()| None),
+    )
+}
+
+/// `eam remove`: removes the designated addons from the target.
+fn cmd_remove(config: &Config, args: &RemoveArgs) -> Result<()> {
+    let target_root = config.target()?;
+    let comparison = compare_folders(config)?;
+    println!();
+
+    for filter in &args.filters {
+        if !any_match(comparison.pairs.iter().map(|pair| &pair.target), filter) {
+            println!("No addon in the target matches \"{filter}\".");
+        }
+    }
+    let selected_pairs: Vec<&Pair> = comparison
+        .pairs
+        .iter()
+        .filter(|pair| matches_any_filter(&pair.target, &args.filters))
+        .collect();
+    if selected_pairs.is_empty() {
+        println!("Nothing to remove.");
+        return Ok(());
+    }
+
+    let backup = if args.no_backup {
+        None
+    } else {
+        config.backup_settings()
+    };
+    let selected: Vec<&Addon> = selected_pairs.iter().map(|pair| &pair.target).collect();
+    println!("{} addon(s) to remove:", selected.len());
+    print_addon_sizes(&selected)?;
+    match &backup {
+        Some(backup) => println!("They will be backed up to {}", backup.root.display()),
+        None => println!("No backup: they will be deleted."),
+    }
+    let missing_in_source: Vec<&str> = selected_pairs
+        .iter()
+        .filter(|pair| pair.source.is_none())
+        .map(|pair| pair.target.name.as_str())
+        .collect();
+    if !missing_in_source.is_empty() {
+        println!(
+            "Not in the source, so `eam add` cannot bring them back: {}",
+            missing_in_source.join(", ")
+        );
+    }
+
+    if !should_apply(args.dry_run, args.yes)? {
+        return Ok(());
+    }
+    apply_to_each(
+        &selected,
+        |addon| &addon.name,
+        |addon| sync::remove_addon(addon, target_root, backup.as_ref()),
+    )
+}
+
+/// Decides whether the plan that was just printed must be applied: never for a
+/// dry run, otherwise after confirmation unless `yes` is set.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be written to or read from.
+fn should_apply(dry_run: bool, yes: bool) -> Result<bool> {
+    if dry_run {
+        println!("\nDry run: nothing was changed.");
+        return Ok(false);
+    }
+    if !yes && !confirm("\nContinue?")? {
+        println!("Cancelled.");
+        return Ok(false);
     }
     println!();
-    apply_updates(&selected, target_root, backup.as_ref())
+    Ok(true)
 }
 
 /// Returns the addons to update, as `(target, source)` pairs borrowed from
@@ -453,26 +619,49 @@ fn print_plan(selected: &[(&Addon, &Addon)], backup: Option<&Backup>) -> Result<
     Ok(())
 }
 
-/// Updates each selected addon in turn and prints the outcome.
-///
-/// A failure does not stop the following updates.
+/// Prints the name, version and size of each addon, and returns the total size
+/// in bytes.
 ///
 /// # Errors
 ///
-/// Returns an error if at least one update failed.
-fn apply_updates(
-    selected: &[(&Addon, &Addon)],
-    target_root: &Path,
-    backup: Option<&Backup>,
+/// Returns an error if the size of an addon cannot be computed.
+fn print_addon_sizes(addons: &[&Addon]) -> Result<u64> {
+    let mut total_bytes = 0;
+    for addon in addons {
+        let size_bytes = fsutil::dir_size(&addon.path)?;
+        total_bytes += size_bytes;
+        println!(
+            "  {:<45} {:>10} {:>9}  [{}]",
+            truncate(&addon.name, 45),
+            version_text(addon),
+            fsutil::human_size(size_bytes),
+            addon.guid,
+        );
+    }
+    Ok(total_bytes)
+}
+
+/// Runs `action` on each selected item in turn and prints the outcome, which
+/// may include a warning. `name_of` returns the name shown for an item.
+///
+/// A failure does not stop the following items.
+///
+/// # Errors
+///
+/// Returns an error if at least one action failed.
+fn apply_to_each<T>(
+    selected: &[T],
+    name_of: impl Fn(&T) -> &str,
+    action: impl Fn(&T) -> Result<Option<String>>,
 ) -> Result<()> {
     let mut failure_count = 0;
-    for (index, (target, source)) in selected.iter().enumerate() {
-        print!("[{}/{}] {} ... ", index + 1, selected.len(), target.name);
+    for (index, item) in selected.iter().enumerate() {
+        print!("[{}/{}] {} ... ", index + 1, selected.len(), name_of(item));
         // Show the line before the copy starts, since it can take a while.
         io::stdout().flush()?;
 
         let started_at = Instant::now();
-        match sync::update_addon(target, source, target_root, backup) {
+        match action(item) {
             Ok(warning) => {
                 let seconds = started_at.elapsed().as_secs_f64();
                 println!("ok ({seconds:.1} s)");
@@ -488,19 +677,38 @@ fn apply_updates(
     }
 
     if failure_count > 0 {
-        bail!("{failure_count} of {} update(s) failed", selected.len());
+        bail!("{failure_count} of {} addon(s) failed", selected.len());
     }
     println!("\nDone.");
     Ok(())
 }
 
-/// Returns `true` if `filter` designates `addon`: either its exact GUID, or a
-/// part of its name or folder name, ignoring case.
+/// Returns `true` if `filter` designates `addon`: either its exact GUID or
+/// folder name, or a part of its name or folder name, ignoring case.
+///
+/// The GUID that ends the folder name is left out of partial matches: `ace`
+/// must not designate an unrelated addon because its GUID contains `ACE`.
 fn matches_filter(addon: &Addon, filter: &str) -> bool {
     let filter = filter.to_lowercase();
-    addon.guid.eq_ignore_ascii_case(&filter)
+    let guid = addon.guid.to_lowercase();
+    let dir_name = addon.dir_name.to_lowercase();
+    let dir_name_without_guid = dir_name.strip_suffix(&guid).unwrap_or(&dir_name);
+    guid == filter
+        || dir_name == filter
         || addon.name.to_lowercase().contains(&filter)
-        || addon.dir_name.to_lowercase().contains(&filter)
+        || dir_name_without_guid.contains(&filter)
+}
+
+/// Returns `true` if at least one of `filters` designates `addon`.
+fn matches_any_filter(addon: &Addon, filters: &[String]) -> bool {
+    filters.iter().any(|filter| matches_filter(addon, filter))
+}
+
+/// Returns `true` if `filter` designates at least one of `addons`.
+fn any_match<'a>(addons: impl IntoIterator<Item = &'a Addon>, filter: &str) -> bool {
+    addons
+        .into_iter()
+        .any(|addon| matches_filter(addon, filter))
 }
 
 /// Asks a yes/no question on the terminal; the default answer is no.
@@ -532,5 +740,27 @@ fn truncate(text: &str, max_chars: usize) -> String {
         let mut truncated: String = text.chars().take(max_chars - 1).collect();
         truncated.push('…');
         truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_matches_names_but_not_parts_of_the_guid() {
+        let addon = Addon {
+            dir_name: "BushwarHeli_65ACE00D9941A380".to_string(),
+            path: PathBuf::new(),
+            guid: "65ACE00D9941A380".to_string(),
+            name: "BUSHWAR Alouette III".to_string(),
+            version: None,
+        };
+
+        assert!(matches_filter(&addon, "alouette"));
+        assert!(matches_filter(&addon, "bushwarheli"));
+        assert!(matches_filter(&addon, "65ace00d9941a380"));
+        assert!(matches_filter(&addon, "BushwarHeli_65ACE00D9941A380"));
+        assert!(!matches_filter(&addon, "ace"));
     }
 }

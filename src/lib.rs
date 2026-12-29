@@ -1,5 +1,5 @@
-//! Core of the Enfusion Addon Manager: discovery, comparison and update of
-//! the Arma Enfusion Workbench addons.
+//! Core of the Enfusion Addon Manager: discovery, comparison, update,
+//! installation and removal of the Arma Enfusion Workbench addons.
 //!
 //! This library is shared by the two programs of the package: the `eam`
 //! command-line tool and the `eam-gui` window.
