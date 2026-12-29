@@ -15,8 +15,9 @@ use clap::{Args, Parser, Subcommand};
 
 use enfusion_addon_manager::addon::Addon;
 use enfusion_addon_manager::config::Config;
+use enfusion_addon_manager::deps::{self, Missing, RemovalPlan};
 use enfusion_addon_manager::fsutil;
-use enfusion_addon_manager::sync::{self, Backup, Comparison, Pair, Status};
+use enfusion_addon_manager::sync::{self, Action, Backup, Comparison, Pair, Status};
 
 // Help texts are given with `about` and `help` attributes instead of doc
 // comments, which clap would otherwise display: the code comments can then
@@ -51,7 +52,7 @@ enum Command {
     Status(StatusArgs),
     #[command(about = "Update the target addons from the source")]
     Update(UpdateArgs),
-    #[command(about = "Add to the target some addons that only the source has")]
+    #[command(about = "Add to the target some addons of the source, and those they need")]
     Add(AddArgs),
     #[command(about = "Remove addons from the target (the source is not changed)")]
     Remove(RemoveArgs),
@@ -166,6 +167,13 @@ struct RemoveArgs {
     dry_run: bool,
     #[arg(long, short, help = "Don't ask for confirmation")]
     yes: bool,
+    #[arg(long, help = "Also remove the installed addons that need them")]
+    with_dependents: bool,
+    #[arg(
+        long,
+        help = "Also remove the addons they needed, if no other addon needs them"
+    )]
+    with_unneeded: bool,
     #[arg(long, help = "Delete the addons without backing them up")]
     no_backup: bool,
 }
@@ -394,25 +402,30 @@ fn cmd_update(config: &Config, args: &UpdateArgs) -> Result<()> {
         println!("Nothing to update.");
         return Ok(());
     }
+    // The new versions may need addons that the old ones did not.
+    let sources: Vec<&Addon> = selected.iter().map(|(_, source)| *source).collect();
+    let missing = missing_dependencies(&comparison, &sources);
 
     let backup = if args.no_backup {
         None
     } else {
         config.backup_settings()
     };
-    print_plan(&selected, backup.as_ref())?;
+    print_plan(&selected, &missing, backup.as_ref())?;
 
     if !should_apply(args.dry_run, args.yes)? {
         return Ok(());
     }
-    apply_to_each(
-        &selected,
-        |(target, _)| &target.name,
-        |(target, source)| sync::update_addon(target, source, target_root, backup.as_ref()),
-    )
+    let mut actions = install_actions(&missing);
+    actions.extend(selected.iter().map(|(target, source)| Action::Update {
+        target: (*target).clone(),
+        source: (*source).clone(),
+    }));
+    apply_actions(&actions, target_root, backup.as_ref())
 }
 
-/// `eam add`: installs the designated addons that only the source has.
+/// `eam add`: installs the designated addons that only the source has, and
+/// their dependencies.
 fn cmd_add(config: &Config, args: &AddArgs) -> Result<()> {
     let target_root = config.target()?;
     let comparison = compare_folders(config)?;
@@ -438,19 +451,25 @@ fn cmd_add(config: &Config, args: &AddArgs) -> Result<()> {
         println!("Nothing to add.");
         return Ok(());
     }
+    let missing = missing_dependencies(&comparison, &selected);
 
     println!("{} addon(s) to add:", selected.len());
-    let total_bytes = print_addon_sizes(&selected)?;
-    println!("Total to copy: {}", fsutil::human_size(total_bytes));
+    let selected_bytes = print_addon_sizes(&selected)?;
+    let required_bytes = print_required(&missing)?;
+    println!(
+        "Total to copy: {}",
+        fsutil::human_size(selected_bytes + required_bytes)
+    );
+    print_unavailable(&missing);
 
     if !should_apply(args.dry_run, args.yes)? {
         return Ok(());
     }
-    apply_to_each(
-        &selected,
-        |addon| &addon.name,
-        |addon| sync::install_addon(addon, target_root).map(|()| None),
-    )
+    let mut actions = install_actions(&missing);
+    actions.extend(selected.iter().map(|addon| Action::Install {
+        source: (*addon).clone(),
+    }));
+    apply_actions(&actions, target_root, None)
 }
 
 /// `eam remove`: removes the designated addons from the target.
@@ -459,53 +478,105 @@ fn cmd_remove(config: &Config, args: &RemoveArgs) -> Result<()> {
     let comparison = compare_folders(config)?;
     println!();
 
+    let addons: Vec<&Addon> = comparison.pairs.iter().map(|pair| &pair.target).collect();
+    let projects: Vec<&Addon> = comparison.projects_in_target.iter().collect();
     for filter in &args.filters {
-        if !any_match(comparison.pairs.iter().map(|pair| &pair.target), filter) {
+        if !any_match(addons.iter().copied(), filter) {
             println!("No addon in the target matches \"{filter}\".");
         }
     }
-    let selected_pairs: Vec<&Pair> = comparison
-        .pairs
+    let selected: Vec<&Addon> = addons
         .iter()
-        .filter(|pair| matches_any_filter(&pair.target, &args.filters))
+        .copied()
+        .filter(|addon| matches_any_filter(addon, &args.filters))
         .collect();
-    if selected_pairs.is_empty() {
+    if selected.is_empty() {
         println!("Nothing to remove.");
         return Ok(());
     }
+    let plan = deps::plan_removal(&selected, &addons, &projects, args.with_dependents, |_| {
+        args.with_unneeded
+    });
 
     let backup = if args.no_backup {
         None
     } else {
         config.backup_settings()
     };
-    let selected: Vec<&Addon> = selected_pairs.iter().map(|pair| &pair.target).collect();
-    println!("{} addon(s) to remove:", selected.len());
-    print_addon_sizes(&selected)?;
+    println!("{} addon(s) to remove:", plan.removed.len());
+    print_addon_sizes(&plan.removed)?;
     match &backup {
         Some(backup) => println!("They will be backed up to {}", backup.root.display()),
         None => println!("No backup: they will be deleted."),
     }
-    let missing_in_source: Vec<&str> = selected_pairs
-        .iter()
-        .filter(|pair| pair.source.is_none())
-        .map(|pair| pair.target.name.as_str())
-        .collect();
-    if !missing_in_source.is_empty() {
-        println!(
-            "Not in the source, so `eam add` cannot bring them back: {}",
-            missing_in_source.join(", ")
-        );
-    }
+    print_removal_consequences(&plan, &comparison, args);
 
     if !should_apply(args.dry_run, args.yes)? {
         return Ok(());
     }
-    apply_to_each(
-        &selected,
-        |addon| &addon.name,
-        |addon| sync::remove_addon(addon, target_root, backup.as_ref()),
-    )
+    let actions: Vec<Action> = plan
+        .removed
+        .iter()
+        .map(|addon| Action::Remove {
+            target: (*addon).clone(),
+        })
+        .collect();
+    apply_actions(&actions, target_root, backup.as_ref())
+}
+
+/// Prints what the user should know before accepting `plan`: the addons that
+/// cannot be added back, those that will stop working and those that are no
+/// longer needed.
+fn print_removal_consequences(plan: &RemovalPlan, comparison: &Comparison, args: &RemoveArgs) {
+    let missing_in_source: Vec<&Addon> = comparison
+        .pairs
+        .iter()
+        .filter(|pair| pair.source.is_none())
+        .map(|pair| &pair.target)
+        .filter(|target| plan.removed.iter().any(|addon| addon.path == target.path))
+        .collect();
+    if !missing_in_source.is_empty() {
+        println!("\nNot in the source, so `eam add` cannot bring them back:");
+        print_names(&missing_in_source);
+    }
+    if !plan.broken.is_empty() {
+        println!("\nWarning: still installed, but will miss an addon they need:");
+        print_names(&plan.broken);
+        if !args.with_dependents && !plan.dependents.is_empty() {
+            println!("Add --with-dependents to remove the addons that need the removed ones.");
+        }
+    }
+    if !plan.unneeded.is_empty() && !args.with_unneeded {
+        println!("\nNo longer needed by any other addon:");
+        print_names(&plan.unneeded);
+        println!("Add --with-unneeded to remove them too.");
+    }
+}
+
+/// Prints the name of each addon on its own line.
+fn print_names(addons: &[&Addon]) {
+    for addon in addons {
+        println!("  {}", addon.name);
+    }
+}
+
+/// Returns the dependencies to install along with `sources`, the source addons
+/// about to be copied.
+fn missing_dependencies<'a>(comparison: &'a Comparison, sources: &[&'a Addon]) -> Missing<'a> {
+    let addons = comparison.pairs.iter().map(|pair| &pair.target);
+    let installed = addons.chain(&comparison.projects_in_target);
+    deps::missing_dependencies(sources, installed, &comparison.only_in_source)
+}
+
+/// Returns the installations that provide the missing dependencies.
+fn install_actions(missing: &Missing) -> Vec<Action> {
+    missing
+        .required
+        .iter()
+        .map(|required| Action::Install {
+            source: required.addon.clone(),
+        })
+        .collect()
 }
 
 /// Decides whether the plan that was just printed must be applied: never for a
@@ -589,12 +660,17 @@ fn select_updates<'a>(
     selected
 }
 
-/// Prints what an update would do: addons, versions, sizes and backup folder.
+/// Prints what an update would do: addons, versions, sizes, dependencies to add
+/// and backup folder.
 ///
 /// # Errors
 ///
 /// Returns an error if the size of a source addon cannot be computed.
-fn print_plan(selected: &[(&Addon, &Addon)], backup: Option<&Backup>) -> Result<()> {
+fn print_plan(
+    selected: &[(&Addon, &Addon)],
+    missing: &Missing,
+    backup: Option<&Backup>,
+) -> Result<()> {
     println!("{} addon(s) to update:", selected.len());
     let mut total_bytes = 0;
     for (target, source) in selected {
@@ -608,6 +684,7 @@ fn print_plan(selected: &[(&Addon, &Addon)], backup: Option<&Backup>) -> Result<
             fsutil::human_size(size_bytes),
         );
     }
+    total_bytes += print_required(missing)?;
     println!("Total to copy: {}", fsutil::human_size(total_bytes));
     match backup {
         Some(backup) => println!(
@@ -616,7 +693,52 @@ fn print_plan(selected: &[(&Addon, &Addon)], backup: Option<&Backup>) -> Result<
         ),
         None => println!("No backup: old versions will be deleted."),
     }
+    print_unavailable(missing);
     Ok(())
+}
+
+/// Prints the dependencies that will be added, if any, and returns their total
+/// size in bytes.
+///
+/// # Errors
+///
+/// Returns an error if the size of an addon cannot be computed.
+fn print_required(missing: &Missing) -> Result<u64> {
+    if missing.required.is_empty() {
+        return Ok(0);
+    }
+    println!(
+        "{} addon(s) to add because others need them:",
+        missing.required.len()
+    );
+    let mut total_bytes = 0;
+    for required in &missing.required {
+        let size_bytes = fsutil::dir_size(&required.addon.path)?;
+        total_bytes += size_bytes;
+        println!(
+            "  {:<45} {:>10} {:>9}  (required by {})",
+            truncate(&required.addon.name, 45),
+            version_text(required.addon),
+            fsutil::human_size(size_bytes),
+            required.required_by.name,
+        );
+    }
+    Ok(total_bytes)
+}
+
+/// Warns about the dependencies that are not in the source, if any.
+fn print_unavailable(missing: &Missing) {
+    if missing.unavailable.is_empty() {
+        return;
+    }
+    println!("\nWarning: needed but not in the source, download them with the game first:");
+    for unavailable in &missing.unavailable {
+        println!(
+            "  {} (required by {})",
+            unavailable.dependency.label(),
+            unavailable.required_by.name
+        );
+    }
 }
 
 /// Prints the name, version and size of each addon, and returns the total size
@@ -641,30 +763,30 @@ fn print_addon_sizes(addons: &[&Addon]) -> Result<u64> {
     Ok(total_bytes)
 }
 
-/// Runs `action` on each selected item in turn and prints the outcome, which
-/// may include a warning. `name_of` returns the name shown for an item.
+/// Runs each action in turn and prints its outcome.
 ///
-/// A failure does not stop the following items.
+/// A failure does not stop the following actions.
 ///
 /// # Errors
 ///
 /// Returns an error if at least one action failed.
-fn apply_to_each<T>(
-    selected: &[T],
-    name_of: impl Fn(&T) -> &str,
-    action: impl Fn(&T) -> Result<Option<String>>,
-) -> Result<()> {
+fn apply_actions(actions: &[Action], target_root: &Path, backup: Option<&Backup>) -> Result<()> {
     let mut failure_count = 0;
-    for (index, item) in selected.iter().enumerate() {
-        print!("[{}/{}] {} ... ", index + 1, selected.len(), name_of(item));
+    for (index, action) in actions.iter().enumerate() {
+        print!(
+            "[{}/{}] {} ... ",
+            index + 1,
+            actions.len(),
+            action.addon_name()
+        );
         // Show the line before the copy starts, since it can take a while.
         io::stdout().flush()?;
 
         let started_at = Instant::now();
-        match action(item) {
+        match action.run(target_root, backup) {
             Ok(warning) => {
                 let seconds = started_at.elapsed().as_secs_f64();
-                println!("ok ({seconds:.1} s)");
+                println!("{} ({seconds:.1} s)", action.done_label());
                 if let Some(warning) = warning {
                     println!("      warning: {warning}");
                 }
@@ -677,7 +799,7 @@ fn apply_to_each<T>(
     }
 
     if failure_count > 0 {
-        bail!("{failure_count} of {} addon(s) failed", selected.len());
+        bail!("{failure_count} of {} addon(s) failed", actions.len());
     }
     println!("\nDone.");
     Ok(())
@@ -755,6 +877,7 @@ mod tests {
             guid: "65ACE00D9941A380".to_string(),
             name: "BUSHWAR Alouette III".to_string(),
             version: None,
+            dependencies: Vec::new(),
         };
 
         assert!(matches_filter(&addon, "alouette"));

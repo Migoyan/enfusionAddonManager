@@ -9,55 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use eframe::egui;
-use enfusion_addon_manager::addon::Addon;
-use enfusion_addon_manager::sync::{self, Backup};
-
-/// What to do with an addon.
-pub enum Action {
-    /// Replace the installed version with the one of the source.
-    Update { target: Addon, source: Addon },
-    /// Copy an addon that only the source has.
-    Install { source: Addon },
-    /// Remove an addon from the target.
-    Remove { target: Addon },
-}
-
-impl Action {
-    /// Returns the name of the addon, as shown to the user.
-    fn addon_name(&self) -> &str {
-        match self {
-            Action::Update { target, .. } | Action::Remove { target } => &target.name,
-            Action::Install { source } => &source.name,
-        }
-    }
-
-    /// Returns the word that describes the action once it is done.
-    fn done_label(&self) -> &'static str {
-        match self {
-            Action::Update { .. } => "updated",
-            Action::Install { .. } => "installed",
-            Action::Remove { .. } => "removed",
-        }
-    }
-
-    /// Performs the action. Returns a warning if it is done, but the old
-    /// version could not be backed up or deleted.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the action failed. Nothing has changed then.
-    fn run(&self, target_root: &Path, backup: Option<&Backup>) -> Result<Option<String>> {
-        match self {
-            Action::Update { target, source } => {
-                sync::update_addon(target, source, target_root, backup)
-            }
-            Action::Install { source } => sync::install_addon(source, target_root).map(|()| None),
-            Action::Remove { target } => sync::remove_addon(target, target_root, backup),
-        }
-    }
-}
+use enfusion_addon_manager::sync::{Action, Backup};
 
 /// One addon to process.
 pub struct Job {
@@ -157,6 +110,7 @@ fn notify(sender: &Sender<WorkerMessage>, context: &egui::Context, message: Work
 #[cfg(test)]
 mod tests {
     use super::*;
+    use enfusion_addon_manager::addon::Addon;
     use std::fs;
 
     /// Creates an addon folder `<name>_AA` holding a single `<marker>.txt`
@@ -172,6 +126,7 @@ mod tests {
             guid: "AA".to_string(),
             name: name.to_string(),
             version: Some(marker.to_string()),
+            dependencies: Vec::new(),
         }
     }
 

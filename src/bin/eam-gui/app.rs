@@ -1,7 +1,7 @@
 //! The main window: folder settings at the top, the table of addons in the
 //! middle, and the update controls with an activity log at the bottom.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -10,10 +10,11 @@ use egui_extras::{Column, TableBuilder};
 
 use enfusion_addon_manager::addon::Addon;
 use enfusion_addon_manager::config::Config;
+use enfusion_addon_manager::deps::{self, RemovalPlan, Unavailable};
 use enfusion_addon_manager::fsutil::{dir_size, human_size};
-use enfusion_addon_manager::sync::{self, Pair, Status};
+use enfusion_addon_manager::sync::{self, Action, Pair, Status};
 
-use crate::worker::{self, Action, Job, Outcome, WorkerMessage};
+use crate::worker::{self, Job, Outcome, WorkerMessage};
 
 const GREEN: Color32 = Color32::from_rgb(70, 170, 70);
 const BLUE: Color32 = Color32::from_rgb(80, 150, 220);
@@ -104,6 +105,35 @@ impl Row {
             size_bytes: self.size_bytes,
         })
     }
+
+    /// Describes what the update or installation of the row changes, for
+    /// example `ACE Core Dev   1.5.42 → 1.5.45`.
+    fn change_text(&self) -> String {
+        format!(
+            "{}   {} → {}",
+            self.addon().name,
+            self.target().map_or("not installed", version_text),
+            self.source().map_or("-", version_text)
+        )
+    }
+}
+
+/// What "Update" does: the ticked rows and what they need.
+struct UpdatePlan<'a> {
+    ticked: Vec<&'a Row>,
+    /// Rows of the dependencies to install as well, each with one of the
+    /// addons that need it.
+    required: Vec<(&'a Row, &'a Addon)>,
+    /// Dependencies that are neither installed nor in the source.
+    unavailable: Vec<Unavailable<'a>>,
+}
+
+impl<'a> UpdatePlan<'a> {
+    /// Returns every row to process, dependencies first.
+    fn rows(&self) -> impl Iterator<Item = &'a Row> {
+        let required = self.required.iter().map(|(row, _)| *row);
+        required.chain(self.ticked.iter().copied())
+    }
 }
 
 /// Which rows of the addon table are shown.
@@ -132,9 +162,20 @@ impl RowFilter {
 /// An addon whose removal awaits the user's confirmation.
 struct PendingRemoval {
     target: Addon,
-    /// Whether the source also has the addon, so that it can be installed
-    /// again.
-    in_source: bool,
+    /// Whether to remove the addons that need it too.
+    with_dependents: bool,
+    /// Folders of the addons no longer needed that are ticked for removal too.
+    ticked: HashSet<PathBuf>,
+}
+
+impl PendingRemoval {
+    fn new(target: Addon) -> PendingRemoval {
+        PendingRemoval {
+            target,
+            with_dependents: false,
+            ticked: HashSet::new(),
+        }
+    }
 }
 
 /// A line of the activity log.
@@ -182,6 +223,8 @@ pub struct App {
     /// Backup folder to reuse when backups are switched back on.
     last_backup_dir: Option<PathBuf>,
     rows: Vec<Row>,
+    /// Local projects of the target, not shown but which may need addons.
+    projects: Vec<Addon>,
     /// Summary of the last comparison, shown above the table.
     summary: String,
     /// Reason why the folders could not be compared, shown instead of the
@@ -215,6 +258,7 @@ impl App {
             config_path,
             last_backup_dir,
             rows: Vec::new(),
+            projects: Vec::new(),
             summary: String::new(),
             load_error: None,
             filter: RowFilter {
@@ -234,6 +278,7 @@ impl App {
     /// Scans both folders again and rebuilds the table.
     fn refresh(&mut self) {
         self.rows.clear();
+        self.projects.clear();
         self.summary.clear();
         self.load_error = None;
 
@@ -245,6 +290,7 @@ impl App {
         match sync::compare_dirs(source_dir, target_dir) {
             Ok(comparison) => {
                 self.summary = comparison.summary();
+                self.projects = comparison.projects_in_target;
                 let installed = comparison.pairs.into_iter().map(Entry::Installed);
                 let not_installed = comparison
                     .only_in_source
@@ -296,16 +342,56 @@ impl App {
         self.save_config();
     }
 
-    /// Starts updating or installing the ticked addons.
+    /// Works out what updating or installing the ticked addons implies.
+    fn update_plan(&self) -> UpdatePlan<'_> {
+        let ticked: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|row| row.selected && row.is_selectable())
+            .collect();
+        let sources: Vec<&Addon> = ticked.iter().filter_map(|row| row.source()).collect();
+        let not_installed = || self.rows.iter().filter(|row| row.target().is_none());
+        let missing = deps::missing_dependencies(
+            &sources,
+            self.rows
+                .iter()
+                .filter_map(Row::target)
+                .chain(&self.projects),
+            not_installed().filter_map(Row::source),
+        );
+        let required = missing
+            .required
+            .iter()
+            .filter_map(|required| {
+                let row = not_installed().find(|row| row.addon().guid == required.addon.guid)?;
+                Some((row, required.required_by))
+            })
+            .collect();
+        UpdatePlan {
+            ticked,
+            required,
+            unavailable: missing.unavailable,
+        }
+    }
+
+    /// Works out what `removal` implies.
+    fn removal_plan<'a>(&'a self, removal: &'a PendingRemoval) -> RemovalPlan<'a> {
+        let addons: Vec<&Addon> = self.rows.iter().filter_map(Row::target).collect();
+        let projects: Vec<&Addon> = self.projects.iter().collect();
+        deps::plan_removal(
+            &[&removal.target],
+            &addons,
+            &projects,
+            removal.with_dependents,
+            |addon| removal.ticked.contains(&addon.path),
+        )
+    }
+
+    /// Starts updating or installing the ticked addons and what they need.
     fn start_update(&mut self, context: &egui::Context) {
         // The worker thread needs its own copy of the addons, since the table
         // keeps being displayed (and rebuilt) while it runs.
-        let jobs: Vec<Job> = self
-            .rows
-            .iter()
-            .filter(|row| row.selected)
-            .filter_map(Row::job)
-            .collect();
+        let jobs: Vec<Job> = self.update_plan().rows().filter_map(Row::job).collect();
         let total_bytes = jobs.iter().map(|job| job.size_bytes).sum();
         self.log.push(LogLine::info(format!(
             "Processing {} addon(s), {} to copy…",
@@ -315,15 +401,20 @@ impl App {
         self.start_jobs(jobs, false, context);
     }
 
-    /// Starts removing `target`.
-    fn start_removal(&mut self, target: Addon, context: &egui::Context) {
-        self.log
-            .push(LogLine::info(format!("Removing {}…", target.name)));
-        let job = Job {
-            action: Action::Remove { target },
-            size_bytes: 0,
-        };
-        self.start_jobs(vec![job], true, context);
+    /// Starts removing the addons `removed`.
+    fn start_removal(&mut self, removed: Vec<Addon>, context: &egui::Context) {
+        self.log.push(LogLine::info(format!(
+            "Removing {} addon(s)…",
+            removed.len()
+        )));
+        let jobs = removed
+            .into_iter()
+            .map(|target| Job {
+                action: Action::Remove { target },
+                size_bytes: 0,
+            })
+            .collect();
+        self.start_jobs(jobs, true, context);
     }
 
     /// Runs `jobs` on a background thread. See [`RunningJobs::keep_ticks`].
@@ -585,10 +676,7 @@ impl App {
                                 .on_hover_text("Remove this addon from the target folder")
                                 .clicked()
                             {
-                                removal_request = Some(PendingRemoval {
-                                    target: target.clone(),
-                                    in_source: row.source().is_some(),
-                                });
+                                removal_request = Some(PendingRemoval::new(target.clone()));
                             }
                         });
                     });
@@ -668,19 +756,15 @@ impl App {
     }
 
     fn confirmation_ui(&mut self, context: &egui::Context) {
-        let selected: Vec<&Row> = self
-            .rows
-            .iter()
-            .filter(|row| row.selected && row.is_selectable())
-            .collect();
-        let total_bytes: u64 = selected.iter().map(|row| row.size_bytes).sum();
-        let action_label = action_label(selected.iter().copied());
-        let replaces_versions = selected.iter().any(|row| row.target().is_some());
+        let plan = self.update_plan();
+        let total_bytes: u64 = plan.rows().map(|row| row.size_bytes).sum();
+        let action_label = action_label(plan.rows());
+        let replaces_versions = plan.ticked.iter().any(|row| row.target().is_some());
 
         let mut start_requested = false;
         let mut cancel_requested = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm_update")).show(context, |ui| {
-            ui.heading(format!("{action_label} {} addon(s)?", selected.len()));
+            ui.heading(format!("{action_label} {} addon(s)?", plan.rows().count()));
             ui.label(format!("{} to copy.", human_size(total_bytes)));
             if replaces_versions {
                 if let Some(dir) = &self.config.backup {
@@ -698,13 +782,35 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(260.0)
                 .show(ui, |ui| {
-                    for row in &selected {
-                        ui.label(format!(
-                            "{}   {} → {}",
-                            row.addon().name,
-                            row.target().map_or("not installed", version_text),
-                            row.source().map_or("-", version_text)
-                        ));
+                    for row in &plan.ticked {
+                        ui.label(row.change_text());
+                    }
+                    if !plan.required.is_empty() {
+                        ui.add_space(6.0);
+                        ui.strong("Also installed, because others need them:");
+                        for (row, required_by) in &plan.required {
+                            ui.label(format!(
+                                "{}   (required by {})",
+                                row.change_text(),
+                                required_by.name
+                            ));
+                        }
+                    }
+                    if !plan.unavailable.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Needed but not in the source, download them with the game first:",
+                            )
+                            .color(ORANGE),
+                        );
+                        for unavailable in &plan.unavailable {
+                            ui.label(format!(
+                                "{}   (required by {})",
+                                unavailable.dependency.label(),
+                                unavailable.required_by.name
+                            ));
+                        }
                     }
                 });
             ui.separator();
@@ -732,7 +838,33 @@ impl App {
             return;
         };
         let target = &removal.target;
+        let plan = self.removal_plan(removal);
+        let removed_count = plan.removed.len();
+        let not_in_source: Vec<&Addon> = self
+            .rows
+            .iter()
+            .filter(|row| row.source().is_none())
+            .filter_map(Row::target)
+            .filter(|target| plan.removed.iter().any(|addon| addon.path == target.path))
+            .collect();
 
+        // The dependents are listed apart, with the choice to remove them.
+        let others_broken: Vec<&Addon> = plan
+            .broken
+            .iter()
+            .copied()
+            .filter(|addon| {
+                !plan
+                    .dependents
+                    .iter()
+                    .any(|dependent| dependent.path == addon.path)
+            })
+            .collect();
+
+        // The dialog edits copies: `plan` borrows the window state until the
+        // end of the frame.
+        let mut with_dependents = removal.with_dependents;
+        let mut ticked = removal.ticked.clone();
         let mut remove_requested = false;
         let mut cancel_requested = false;
         let modal = egui::Modal::new(egui::Id::unique("confirm_removal")).show(context, |ui| {
@@ -743,19 +875,65 @@ impl App {
                 target.dir_name
             ));
             if let Some(dir) = &self.config.backup {
-                ui.label(format!("It will be backed up to {}.", dir.display()));
+                ui.label(format!("Backup folder: {}", dir.display()));
             } else {
-                ui.label(RichText::new("No backup: it will be deleted.").color(ORANGE));
+                ui.label(RichText::new("No backup: the files will be deleted.").color(ORANGE));
             }
-            if !removal.in_source {
+            if !not_in_source.is_empty() {
+                let names: Vec<&str> = not_in_source.iter().map(|addon| &*addon.name).collect();
                 ui.label(
-                    RichText::new("It is not in the source folder: it cannot be reinstalled here.")
-                        .color(ORANGE),
+                    RichText::new(format!(
+                        "Not in the source folder, cannot be reinstalled here: {}",
+                        names.join(", ")
+                    ))
+                    .color(ORANGE),
                 );
             }
+
+            if !plan.dependents.is_empty() {
+                ui.separator();
+                ui.label(format!(
+                    "{} installed addon(s) need it and will not work without it:",
+                    plan.dependents.len()
+                ));
+                name_list(ui, "dependents", &plan.dependents);
+                ui.checkbox(&mut with_dependents, "Remove them too");
+            }
+            if !plan.unneeded.is_empty() {
+                ui.separator();
+                ui.label("No longer needed by any other addon, tick those to remove too:");
+                egui::ScrollArea::vertical()
+                    .id_salt("unneeded")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for addon in &plan.unneeded {
+                            let mut is_ticked = ticked.contains(&addon.path);
+                            if ui.checkbox(&mut is_ticked, addon.name.as_str()).changed() {
+                                if is_ticked {
+                                    ticked.insert(addon.path.clone());
+                                } else {
+                                    ticked.remove(&addon.path);
+                                }
+                            }
+                        }
+                    });
+            }
+            if !others_broken.is_empty() {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "{} will stay but miss an addon they need:",
+                        others_broken.len()
+                    ))
+                    .color(ORANGE),
+                );
+                name_list(ui, "broken", &others_broken);
+            }
+
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Remove").strong()).clicked() {
+                let remove_text = format!("Remove ({removed_count})");
+                if ui.button(RichText::new(remove_text).strong()).clicked() {
                     remove_requested = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -765,11 +943,14 @@ impl App {
         });
 
         if remove_requested {
-            let target = target.clone();
+            let removed: Vec<Addon> = plan.removed.into_iter().cloned().collect();
             self.pending_removal = None;
-            self.start_removal(target, context);
+            self.start_removal(removed, context);
         } else if cancel_requested || modal.should_close() {
             self.pending_removal = None;
+        } else if let Some(removal) = &mut self.pending_removal {
+            removal.with_dependents = with_dependents;
+            removal.ticked = ticked;
         }
     }
 }
@@ -805,6 +986,19 @@ fn pick_folder(current: Option<&Path>) -> Option<PathBuf> {
         dialog = dialog.set_directory(dir);
     }
     dialog.pick_folder()
+}
+
+/// Shows the names of `addons` in a scrollable list. `id` tells apart the lists
+/// of a same dialog.
+fn name_list(ui: &mut egui::Ui, id: &str, addons: &[&Addon]) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(130.0)
+        .show(ui, |ui| {
+            for addon in addons {
+                ui.label(format!("• {}", addon.name));
+            }
+        });
 }
 
 /// Returns the text shown for an optional folder.
@@ -855,6 +1049,14 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Writes in `dir` a project file that depends on the addons `guids`.
+    fn write_project(dir: &Path, guids: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        let guids = guids.join("\" \"");
+        let project = format!("GameProject {{\n Dependencies {{\n  \"{guids}\"\n }}\n}}\n");
+        fs::write(dir.join("addon.gproj"), project).unwrap();
+    }
+
     /// Creates a fake addon `<root>/<name>_<guid>` at `version`.
     fn create_addon(root: &Path, name: &str, guid: &str, version: &str) {
         let addon_dir = root.join(format!("{name}_{guid}"));
@@ -875,6 +1077,7 @@ mod tests {
             config_path: root.join("config.toml"),
             last_backup_dir: None,
             rows: Vec::new(),
+            projects: Vec::new(),
             summary: String::new(),
             load_error: None,
             filter: RowFilter {
@@ -935,7 +1138,7 @@ mod tests {
         app.rows[1].selected = false;
         app.rows[2].selected = true;
         let removed = app.rows[0].target().unwrap().clone();
-        app.start_removal(removed, &egui::Context::default());
+        app.start_removal(vec![removed], &egui::Context::default());
         wait_for_worker(&mut app);
 
         // A is not ticked, or the next update would install it again.
@@ -949,5 +1152,77 @@ mod tests {
 
         assert!(target_root.join("C_03").exists());
         assert!(!target_root.join("A_01").exists());
+    }
+
+    #[test]
+    fn update_also_installs_the_missing_dependencies() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        fs::create_dir_all(&target_root).unwrap();
+        create_addon(&source_root, "Pack", "01", "1.0");
+        create_addon(&source_root, "Core", "02", "1.0");
+        create_addon(&source_root, "Unrelated", "03", "1.0");
+        write_project(&source_root.join("Pack_01"), &["02", "04"]);
+        let mut app = create_app(temp_dir.path());
+
+        let pack = app
+            .rows
+            .iter_mut()
+            .find(|row| row.addon().name == "Pack")
+            .unwrap();
+        pack.selected = true;
+        let plan = app.update_plan();
+        assert_eq!(plan.rows().count(), 2);
+        assert_eq!(plan.unavailable[0].dependency.guid, "04");
+        app.start_update(&egui::Context::default());
+        wait_for_worker(&mut app);
+
+        assert_eq!(
+            row_states(&app),
+            [
+                ("Core", true, false),
+                ("Pack", true, false),
+                ("Unrelated", false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn removal_follows_the_choices_of_the_dialog() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_root = temp_dir.path().join("target");
+        fs::create_dir_all(temp_dir.path().join("source")).unwrap();
+        for (name, guid) in [("Core", "01"), ("Lib", "02"), ("Medical", "03")] {
+            create_addon(&target_root, name, guid, "1.0");
+        }
+        write_project(&target_root.join("Core_01"), &["02"]);
+        write_project(&target_root.join("Medical_03"), &["01"]);
+        write_project(&target_root.join("MyProject"), &["01"]);
+        let mut app = create_app(temp_dir.path());
+        let names = |addons: &[&Addon]| -> Vec<String> {
+            addons.iter().map(|addon| addon.name.clone()).collect()
+        };
+
+        let core = app.rows[0].target().unwrap().clone();
+        let mut removal = PendingRemoval::new(core);
+        let plan = app.removal_plan(&removal);
+        assert_eq!(names(&plan.removed), ["Core"]);
+        assert_eq!(names(&plan.dependents), ["Medical"]);
+        assert_eq!(names(&plan.broken), ["Medical", "MyProject"]);
+
+        removal.with_dependents = true;
+        removal.ticked.insert(target_root.join("Lib_02"));
+        let plan = app.removal_plan(&removal);
+        // The project stays and needs Lib through Core, so Lib is not
+        // suggested and its tick is ignored.
+        assert_eq!(names(&plan.removed), ["Core", "Medical"]);
+        assert_eq!(names(&plan.broken), ["MyProject"]);
+
+        fs::remove_dir_all(target_root.join("MyProject")).unwrap();
+        app.refresh();
+        let plan = app.removal_plan(&removal);
+        assert_eq!(names(&plan.removed), ["Core", "Medical", "Lib"]);
+        assert!(plan.broken.is_empty());
     }
 }

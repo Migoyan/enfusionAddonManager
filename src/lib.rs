@@ -6,5 +6,6 @@
 
 pub mod addon;
 pub mod config;
+pub mod deps;
 pub mod fsutil;
 pub mod sync;

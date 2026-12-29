@@ -56,7 +56,10 @@ pub struct Comparison {
     pub pairs: Vec<Pair>,
     /// Source addons that are not installed in the target, sorted by name.
     pub only_in_source: Vec<Addon>,
-    /// Folders of the target that are not addons.
+    /// Local projects of the target. They are never changed, but they may need
+    /// some of the addons.
+    pub projects_in_target: Vec<Addon>,
+    /// Folders of the target that are not addons, local projects included.
     pub ignored_in_target: Vec<Ignored>,
 }
 
@@ -174,6 +177,7 @@ pub fn compare(source: Scan, target: Scan) -> Comparison {
     Comparison {
         pairs,
         only_in_source,
+        projects_in_target: target.projects,
         ignored_in_target: target.ignored,
     }
 }
@@ -284,6 +288,51 @@ fn sanitize(version: &str) -> String {
             }
         })
         .collect()
+}
+
+/// What to do with an addon.
+#[derive(Debug)]
+pub enum Action {
+    /// Replace the installed version with the one of the source.
+    Update { target: Addon, source: Addon },
+    /// Copy an addon that only the source has.
+    Install { source: Addon },
+    /// Remove an addon from the target.
+    Remove { target: Addon },
+}
+
+impl Action {
+    /// Returns the name of the addon, as shown to the user.
+    pub fn addon_name(&self) -> &str {
+        match self {
+            Action::Update { target, .. } | Action::Remove { target } => &target.name,
+            Action::Install { source } => &source.name,
+        }
+    }
+
+    /// Returns the word that describes the action once it is done.
+    pub fn done_label(&self) -> &'static str {
+        match self {
+            Action::Update { .. } => "updated",
+            Action::Install { .. } => "installed",
+            Action::Remove { .. } => "removed",
+        }
+    }
+
+    /// Performs the action on the addons of `target_root`. Returns a warning
+    /// if it is done, but the old version could not be backed up or deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the action failed. The target is then left as it
+    /// was.
+    pub fn run(&self, target_root: &Path, backup: Option<&Backup>) -> Result<Option<String>> {
+        match self {
+            Action::Update { target, source } => update_addon(target, source, target_root, backup),
+            Action::Install { source } => install_addon(source, target_root).map(|()| None),
+            Action::Remove { target } => remove_addon(target, target_root, backup),
+        }
+    }
 }
 
 /// Replaces the addon `target`, located in `target_root`, with a copy of
