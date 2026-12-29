@@ -91,7 +91,9 @@ The addons that an addon needs are read from its project file (`.gproj`).
   can be removed too. The addons that nothing else needs any more are suggested,
   never removed by default: you may want them for themselves.
 - **Local projects** in the target folder count too: the addons they need are
-  never suggested for removal, and removing one of these shows a warning.
+  never suggested for removal, and removing one of these shows a warning. If the
+  source has an addon with the same GUID as a local project, it is shown as
+  "local project" and cannot be installed next to it.
 
 ## Code layout
 

@@ -56,6 +56,9 @@ pub struct Comparison {
     pub pairs: Vec<Pair>,
     /// Source addons that are not installed in the target, sorted by name.
     pub only_in_source: Vec<Addon>,
+    /// Source addons that the target holds as local projects, sorted by name.
+    /// Installing them would create a second folder with the same GUID.
+    pub held_as_projects: Vec<Addon>,
     /// Local projects of the target. They are never changed, but they may need
     /// some of the addons.
     pub projects_in_target: Vec<Addon>,
@@ -79,7 +82,7 @@ impl Comparison {
             .iter()
             .filter(|pair| pair.source.is_some())
             .count();
-        installed_count + self.only_in_source.len()
+        installed_count + self.only_in_source.len() + self.held_as_projects.len()
     }
 
     /// Returns a one-line summary of the comparison, such as
@@ -108,6 +111,11 @@ impl Comparison {
                 "not in source",
             ),
             (self.only_in_source.len(), "not installed", "not installed"),
+            (
+                self.held_as_projects.len(),
+                "local project",
+                "local projects",
+            ),
         ];
         let parts: Vec<String> = counts
             .into_iter()
@@ -171,12 +179,20 @@ pub fn compare(source: Scan, target: Scan) -> Comparison {
         .collect();
     pairs.sort_by_key(|pair| (pair.status, pair.target.name.to_lowercase()));
 
+    let mut held_as_projects: Vec<Addon> = target
+        .projects
+        .iter()
+        .filter_map(|project| sources_by_guid.remove(&project.guid))
+        .collect();
+    held_as_projects.sort_by_key(|addon| addon.name.to_lowercase());
+
     let mut only_in_source: Vec<Addon> = sources_by_guid.into_values().collect();
     only_in_source.sort_by_key(|addon| addon.name.to_lowercase());
 
     Comparison {
         pairs,
         only_in_source,
+        held_as_projects,
         projects_in_target: target.projects,
         ignored_in_target: target.ignored,
     }
@@ -580,6 +596,32 @@ mod tests {
             comparison.summary(),
             "1 update available, 1 up to date, 1 not in source, 1 not installed"
         );
+    }
+
+    #[test]
+    fn source_addons_held_as_local_projects_are_not_installable() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        create_addon(&source_root, "MyMod_01", "01", "1.0", "content");
+        create_addon(&source_root, "Other_02", "02", "1.0", "content");
+        // The mod being developed: same GUID, but no ServerData.json.
+        let project_dir = target_root.join("MyModProject");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("addon.gproj"),
+            "GameProject {\n GUID \"01\"\n}\n",
+        )
+        .unwrap();
+
+        let comparison = compare_dirs(&source_root, &target_root).unwrap();
+
+        assert_eq!(comparison.held_as_projects.len(), 1);
+        assert_eq!(comparison.held_as_projects[0].guid, "01");
+        assert_eq!(comparison.only_in_source.len(), 1);
+        assert_eq!(comparison.only_in_source[0].guid, "02");
+        assert_eq!(comparison.source_count(), 2);
+        assert_eq!(comparison.summary(), "1 not installed, 1 local project");
     }
 
     #[test]

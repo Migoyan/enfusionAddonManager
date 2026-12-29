@@ -27,6 +27,9 @@ enum Entry {
     Installed(Pair),
     /// An addon that only the source has.
     NotInstalled(Addon),
+    /// A source addon that the target holds as a local project. It is shown,
+    /// but cannot be installed next to the project.
+    LocalProject(Addon),
 }
 
 /// A line of the addon table.
@@ -57,7 +60,7 @@ impl Row {
     fn target(&self) -> Option<&Addon> {
         match &self.entry {
             Entry::Installed(pair) => Some(&pair.target),
-            Entry::NotInstalled(_) => None,
+            Entry::NotInstalled(_) | Entry::LocalProject(_) => None,
         }
     }
 
@@ -65,7 +68,7 @@ impl Row {
     fn source(&self) -> Option<&Addon> {
         match &self.entry {
             Entry::Installed(pair) => pair.source.as_ref(),
-            Entry::NotInstalled(source) => Some(source),
+            Entry::NotInstalled(source) | Entry::LocalProject(source) => Some(source),
         }
     }
 
@@ -74,7 +77,7 @@ impl Row {
     fn addon(&self) -> &Addon {
         match &self.entry {
             Entry::Installed(pair) => &pair.target,
-            Entry::NotInstalled(source) => source,
+            Entry::NotInstalled(source) | Entry::LocalProject(source) => source,
         }
     }
 
@@ -83,22 +86,28 @@ impl Row {
         matches!(&self.entry, Entry::Installed(pair) if pair.status == Status::UpdateAvailable)
     }
 
-    /// Returns `true` if the row can be ticked: only addons present in the
-    /// source can be updated or installed.
+    /// Returns `true` if the row can be ticked: the source must have the
+    /// addon, and the target must not hold it as a local project.
     fn is_selectable(&self) -> bool {
-        self.source().is_some()
+        match &self.entry {
+            Entry::Installed(pair) => pair.source.is_some(),
+            Entry::NotInstalled(_) => true,
+            Entry::LocalProject(_) => false,
+        }
     }
 
     /// Returns the update or installation to run if the row is ticked, or
-    /// `None` if the addon is not in the source.
+    /// `None` if it cannot be ticked.
     fn job(&self) -> Option<Job> {
-        let source = self.source()?.clone();
-        let action = match self.target() {
-            Some(target) => Action::Update {
-                target: target.clone(),
-                source,
+        let action = match &self.entry {
+            Entry::Installed(pair) => Action::Update {
+                target: pair.target.clone(),
+                source: pair.source.clone()?,
             },
-            None => Action::Install { source },
+            Entry::NotInstalled(source) => Action::Install {
+                source: source.clone(),
+            },
+            Entry::LocalProject(_) => return None,
         };
         Some(Job {
             action,
@@ -149,7 +158,7 @@ impl RowFilter {
     fn accepts(&self, row: &Row) -> bool {
         let entry_shown = match &row.entry {
             Entry::Installed(pair) => self.show_up_to_date || pair.status != Status::UpToDate,
-            Entry::NotInstalled(_) => self.show_not_installed,
+            Entry::NotInstalled(_) | Entry::LocalProject(_) => self.show_not_installed,
         };
         let text = self.text.to_lowercase();
         let addon = row.addon();
@@ -296,7 +305,15 @@ impl App {
                     .only_in_source
                     .into_iter()
                     .map(Entry::NotInstalled);
-                self.rows = installed.chain(not_installed).map(Row::new).collect();
+                let local_projects = comparison
+                    .held_as_projects
+                    .into_iter()
+                    .map(Entry::LocalProject);
+                self.rows = installed
+                    .chain(not_installed)
+                    .chain(local_projects)
+                    .map(Row::new)
+                    .collect();
             }
             Err(err) => self.load_error = Some(format!("{err:#}")),
         }
@@ -350,7 +367,11 @@ impl App {
             .filter(|row| row.selected && row.is_selectable())
             .collect();
         let sources: Vec<&Addon> = ticked.iter().filter_map(|row| row.source()).collect();
-        let not_installed = || self.rows.iter().filter(|row| row.target().is_none());
+        let not_installed = || {
+            self.rows
+                .iter()
+                .filter(|row| matches!(row.entry, Entry::NotInstalled(_)))
+        };
         let missing = deps::missing_dependencies(
             &sources,
             self.rows
@@ -653,7 +674,13 @@ impl App {
                                 .on_hover_text(format!("{}\nGUID {}", addon.dir_name, addon.guid));
                         });
                         table_row.col(|ui| {
-                            ui.label(status_text(&row.entry));
+                            let status = ui.label(status_text(&row.entry));
+                            if matches!(row.entry, Entry::LocalProject(_)) {
+                                status.on_hover_text(
+                                    "The target folder holds a local project with the same GUID, \
+                                     which is never replaced",
+                                );
+                            }
                         });
                         table_row.col(|ui| {
                             ui.label(row.target().map_or("-", version_text));
@@ -1011,8 +1038,10 @@ fn path_text(dir: Option<&Path>) -> RichText {
 
 /// Returns the colored label of the status of an addon.
 fn status_text(entry: &Entry) -> RichText {
-    let Entry::Installed(pair) = entry else {
-        return RichText::new("not installed").color(BLUE);
+    let pair = match entry {
+        Entry::Installed(pair) => pair,
+        Entry::NotInstalled(_) => return RichText::new("not installed").color(BLUE),
+        Entry::LocalProject(_) => return RichText::new("local project").color(Color32::GRAY),
     };
     let color = match pair.status {
         Status::UpdateAvailable => GREEN,
@@ -1030,6 +1059,7 @@ fn action_label<'a>(selected_rows: impl Iterator<Item = &'a Row>) -> &'static st
         match row.entry {
             Entry::Installed(_) => has_update = true,
             Entry::NotInstalled(_) => has_install = true,
+            Entry::LocalProject(_) => {}
         }
     }
     match (has_update, has_install) {
@@ -1186,6 +1216,40 @@ mod tests {
                 ("Unrelated", false, false)
             ]
         );
+    }
+
+    #[test]
+    fn local_projects_are_shown_but_never_installed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source_root = temp_dir.path().join("source");
+        let target_root = temp_dir.path().join("target");
+        create_addon(&source_root, "Pack", "01", "1.0");
+        create_addon(&source_root, "MyMod", "02", "1.0");
+        write_project(&source_root.join("Pack_01"), &["02"]);
+        let project_dir = target_root.join("MyModProject");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("addon.gproj"),
+            "GameProject {\n GUID \"02\"\n}\n",
+        )
+        .unwrap();
+        let mut app = create_app(temp_dir.path());
+        assert!(matches!(app.rows[1].entry, Entry::LocalProject(_)));
+        assert!(!app.rows[1].is_selectable());
+
+        // Even ticked, it is not installed, and the project provides the
+        // dependency of the other addon.
+        for row in &mut app.rows {
+            row.selected = true;
+        }
+        let plan = app.update_plan();
+        assert!(plan.required.is_empty());
+        assert!(plan.unavailable.is_empty());
+        app.start_update(&egui::Context::default());
+        wait_for_worker(&mut app);
+
+        assert!(target_root.join("Pack_01").exists());
+        assert!(!target_root.join("MyMod_02").exists());
     }
 
     #[test]

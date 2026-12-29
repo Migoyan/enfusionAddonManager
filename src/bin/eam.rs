@@ -330,6 +330,12 @@ fn cmd_status(config: &Config, args: &StatusArgs) -> Result<()> {
             }
             println!("Run `eam add <ADDON>` to install one of them.");
         }
+        if !comparison.held_as_projects.is_empty() {
+            println!("\nIn the source, but local projects in the target (never replaced):");
+            for addon in &comparison.held_as_projects {
+                println!("  {} {}  [{}]", addon.name, version_text(addon), addon.guid);
+            }
+        }
         if !comparison.ignored_in_target.is_empty() {
             println!("\nIgnored folders in the target:");
             for folder in &comparison.ignored_in_target {
@@ -438,6 +444,8 @@ fn cmd_add(config: &Config, args: &AddArgs) -> Result<()> {
         let installed = comparison.pairs.iter().map(|pair| &pair.target);
         if any_match(installed, filter) {
             println!("\"{filter}\" is already installed.");
+        } else if any_match(&comparison.held_as_projects, filter) {
+            println!("\"{filter}\" is a local project in the target, it is not replaced.");
         } else {
             println!("No addon in the source matches \"{filter}\".");
         }
